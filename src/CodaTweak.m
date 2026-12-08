@@ -458,7 +458,8 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     config.attributedTitle = [[NSAttributedString alloc]
         initWithString:title
         attributes:@{ NSFontAttributeName: [UIFont systemFontOfSize:10 weight:UIFontWeightMedium] }];
-    config.imagePlacement = UIButtonConfigurationImagePlacementTop;
+    // UIButtonConfiguration.imagePlacement is NSDirectionalRectEdge.
+    config.imagePlacement = NSDirectionalRectEdgeTop;
     config.imagePadding = 2;
     config.contentInsets = NSDirectionalEdgeInsetsMake(2, 8, 2, 8);
     button.configuration = config;
