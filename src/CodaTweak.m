@@ -76,9 +76,12 @@ static uintptr_t CodaImageSlide(void) {
 /// Returns nil if the singleton has not been initialised yet.
 static id CodaPlayerServiceInstance(void) {
     uintptr_t addr = kPlayerServiceStorageVMAddr + CodaImageSlide();
-    id *slot = (id *)(uintptr_t)addr;
-    if (!slot) return nil;
-    return *slot;
+    // Read the stored pointer as a plain void* and bridge it to id:
+    // casting an integer straight to `id *` is disallowed under ARC
+    // (it would imply a __strong reference the compiler cannot manage).
+    void *raw = *(void **)addr;
+    if (!raw) return nil;
+    return (__bridge id)raw;
 }
 
 static void CodaPlayerCallVoid(uintptr_t vmaddr, id svc) {
@@ -173,7 +176,7 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     if ([controller isKindOfClass:[UITabBarController class]]) {
         return (UITabBarController *)controller;
     }
-    for (UIViewController *child in controller.children) {
+    for (UIViewController *child in controller.childViewControllers) {
         UITabBarController *tabs = [self tabBarControllerIn:child];
         if (tabs) return tabs;
     }
@@ -455,7 +458,7 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     config.attributedTitle = [[NSAttributedString alloc]
         initWithString:title
         attributes:@{ NSFontAttributeName: [UIFont systemFontOfSize:10 weight:UIFontWeightMedium] }];
-    config.imagePlacement = UIButtonImagePlacementTop;
+    config.imagePlacement = UIButtonConfigurationImagePlacementTop;
     config.imagePadding = 2;
     config.contentInsets = NSDirectionalEdgeInsetsMake(2, 8, 2, 8);
     button.configuration = config;
