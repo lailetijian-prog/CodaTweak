@@ -248,11 +248,67 @@
 //      30–80pt), because the accessory — or an ancestor — can
 //      be hidden while the tab bar is hidden.
 //
-//  STYLE SWITCHING (v7) — three ways, so the user can always get back:
+//  v9 fixes (2026-12-09, user report on v8 — two issues, screenshot):
+//   1. scrollCollapse subtitle in the WRONG place. The "歌手 ·
+//      专辑" label ended up at the very bottom, over the tab
+//      bar's 探索 item, instead of directly under the song title
+//      in the mini player. Root cause: locateAccessoryInView
+//      walks the whole tab-bar-controller view and returns the
+//      FIRST geometry match — and it recursed INTO the UITabBar's
+//      subtree, whose background view matches the accessory's
+//      geometry (bottom-anchored, ~50pt tall, full width) and was
+//      returned instead of the real accessory; titleLabelInView's
+//      fallback then picked a tab-bar item label as the "title",
+//      and the subtitle was anchored under it. v9: (a) the finder
+//      never descends into a UITabBar subtree; (b) a geometry
+//      match must also contain cover art or a text label in its
+//      subtree (the mini player always has both, a tab-bar
+//      background has neither); (c) the title label used as the
+//      anchor must lie inside the accessory's bounds (and the
+//      fallback only accepts labels with font >= 13pt, so a
+//      ~10pt tab-bar item label can never be the anchor); (d) the
+//      computed subtitle frame must lie fully inside the
+//      accessory's bounds, otherwise the label is not shown at
+//      all — a missing subtitle is better than one in the wrong
+//      place. Content note: the screenshot's "ok · it's ok!
+//      (Explicit)" is the tail of "corook · it's ok!
+//      (Explicit)" — the label was added to the tab-bar
+//      background, which sits BEHIND the tab-bar items, so its
+//      left part ("cor") was covered by them.
+//   2. Safari tap STILL does not open Now Playing (fourth
+//      attempt) — SELF-CHECK, traced from the finger down:
+//      (a) the touch DOES reach the capsule (passthrough host,
+//      marquee label hit-tests to the capsule); (b) the capsule
+//      has a UIPanGestureRecognizer and a UILongPressGesture-
+//      Recognizer, but NO tap recognizer — the "tap" was inferred
+//      in handleCapsulePan: at StateEnded ("moved < 10pt"); (c) a
+//      UIPanGestureRecognizer NEVER BEGINS on a tap that barely
+//      moves (it needs ~10pt of movement first), so for a real
+//      tap the pan transitions to Failed, the switch hits
+//      `default: break;`, and openNowPlaying is NEVER CALLED.
+//      v5–v8 all "fixed" openNowPlaying — the code that runs
+//      AFTER a tap is detected — while the tap itself was never
+//      detected. That is why four versions failed. v9 adds a
+//      dedicated UITapGestureRecognizer on the capsule (requires
+//      the pan to fail, so drags still go to the pan and taps
+//      fire on lift) and deletes the pan's tap inference. (d)
+//      openNowPlaying itself is also strengthened: the reveal
+//      route now hit-tests the WINDOW at the accessory's
+//      track-summary point (converted to window coordinates)
+//      with UIKit's real hitTest, instead of hit-testing the
+//      accessory's own subtree — the real front-to-back order,
+//      and it no longer depends on the accessory subtree walk.
+//      (e) LONG-PRESS IS DELETED ENTIRELY at the user's request:
+//      the capsule long-press and the native tab-bar long-press
+//      are both gone (recognizers, handlers, installers, and the
+//      suppressCapsuleTap flag). Entry points are now only the
+//      Settings page "x插件" button and system Settings. The
+//      long-press also shared the capsule's touch stream with
+//      the pan, so removing it leaves the tap/pan pair clean.
+//
+//  STYLE SWITCHING (v9) — two ways:
 //   - "x插件" entry on the Settings page nav bar (left) → second-level
-//     settings page (pushed). This is the ONLY floating-free entry.
-//   - Long-press the middle capsule (Safari style) → settings page.
-//   - Long-press the native tab bar (original / scrollCollapse style).
+//     settings page (pushed). This is the main entry.
 //   - System Settings → Coda → 底栏样式 (Settings.bundle, must be
 //     added to the IPA at injection time).
 //
@@ -952,8 +1008,9 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 @property (nonatomic, strong) NSTimer *installRetryTimer;
 @property (nonatomic, assign) NSInteger installRetryCount;
 @property (nonatomic, strong) NSTimer *settingsEntryTimer; // polls for the Settings page
-@property (nonatomic, assign) BOOL suppressCapsuleTap; // long-press fired: don't open Now Playing on lift
-@property (nonatomic, assign) BOOL tabBarLongPressInstalled; // long-press on the native tab bar (way back)
+// v9: the long-press style switchers are DELETED (capsule + native
+// tab bar) at the user's request — entry is the Settings page
+// "x插件" button and system Settings only.
 
 @property (nonatomic, weak) UIButton *homeButton;
 @property (nonatomic, weak) UIButton *libraryButton;
@@ -980,9 +1037,8 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 #pragma mark - Plugin settings page ("x插件" second-level menu, v5)
 
 /// The plugin's own settings page, opened from the "x插件" entry in
-/// Coda's Settings page (pushed onto the Settings navigation stack)
-/// or from a long-press (presented modally in its own navigation
-/// controller). It mirrors the fork's Settings > 杂项 > 底栏样式
+/// Coda's Settings page (pushed onto the Settings navigation stack).
+/// It mirrors the fork's Settings > 杂项 > 底栏样式
 /// section exactly: title "底栏样式", a segmented picker
 /// 原始版本 / 滚动收缩 / Safari 风格, and the caption
 /// "Safari 风格：竖屏底栏收成小胶囊，左推荐、右音乐库，中间上划进探索".
@@ -1028,7 +1084,7 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     }
 }
 
-/// Dismiss the page when it was presented modally (long-press path).
+/// Dismiss the page when it was presented modally.
 - (void)dismissSettingsPage {
     [self dismissViewControllerAnimated:YES completion:nil];
 }
@@ -1211,42 +1267,7 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     if (!tabs) return; // not ready yet; the retry timer / next activation retries
     self.tabBarController = tabs;
 
-    // Backup way back (v4): long-press the native tab bar to switch
-    // styles. In original/scrollCollapse our capsules are gone, so
-    // the capsule long-press cannot be used — the tab bar is the
-    // always-visible surface the user can long-press to switch back.
-    [self installTabBarLongPress];
-
     [self applyCurrentStyle];
-}
-
-/// Long-press the native tab bar: open the style picker. The tab bar
-/// is visible in original/scrollCollapse (our capsules are gone
-/// there), so this is the backup route back to Safari when the
-/// capsule long-press has nothing to press. cancelsTouchesInView is
-/// NO so normal tab taps are untouched; the picker only fires after
-/// a 0.6s hold.
-- (void)installTabBarLongPress {
-    UITabBarController *tabs = self.tabBarController;
-    if (!tabs || !tabs.tabBar) return;
-    if (self.tabBarLongPressInstalled) return;
-    UILongPressGestureRecognizer *press =
-        [[UILongPressGestureRecognizer alloc] initWithTarget:self
-                                                      action:@selector(handleTabBarLongPress:)];
-    press.minimumPressDuration = 0.6;
-    press.cancelsTouchesInView = NO;
-    press.delegate = self;
-    [tabs.tabBar addGestureRecognizer:press];
-    self.tabBarLongPressInstalled = YES;
-}
-
-- (void)handleTabBarLongPress:(UILongPressGestureRecognizer *)press {
-    if (press.state != UIGestureRecognizerStateBegan) return;
-    UIImpactFeedbackGenerator *gen =
-        [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
-    [gen prepare];
-    [gen impactOccurred];
-    [self presentPluginSettingsModally];
 }
 
 - (NSString *)readStyle {
@@ -1399,13 +1420,23 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         // titleLabel.frame is in its own superview's coordinates;
         // convert it into the accessory's coordinate space.
         tf = [titleLabel.superview convertRect:tf toView:accessory];
-        CGFloat y = CGRectGetMaxY(tf) + 1.0;
-        // Keep the subtitle inside the accessory (the inline
-        // accessory is short; never let the label hang off the
-        // bottom edge where it would be clipped).
-        if (y + 13.0 > accH - 2.0) y = MAX(0, accH - 15.0);
-        frame = CGRectMake(CGRectGetMinX(tf), y, CGRectGetWidth(tf), 13.0);
-    } else {
+        // v9: the anchor must actually live INSIDE the accessory.
+        // A label from elsewhere in the hierarchy (e.g. a tab-bar
+        // item) converts to a frame outside the accessory's bounds
+        // and must not be used — that is how the v8 subtitle ended
+        // up over the tab bar's 探索 item.
+        if (!CGRectContainsRect(CGRectInset(accessory.bounds, -1, -1), tf)) {
+            titleLabel = nil;
+        } else {
+            CGFloat y = CGRectGetMaxY(tf) + 1.0;
+            // Keep the subtitle inside the accessory (the inline
+            // accessory is short; never let the label hang off the
+            // bottom edge where it would be clipped).
+            if (y + 13.0 > accH - 2.0) y = MAX(0, accH - 15.0);
+            frame = CGRectMake(CGRectGetMinX(tf), y, CGRectGetWidth(tf), 13.0);
+        }
+    }
+    if (!titleLabel) {
         // Geometric fallback: cover on the left, play/pause on the
         // right — the title column sits between them.
         CGFloat coverRight = [self coverRightEdgeInView:accessory accessory:accessory];
@@ -1416,6 +1447,15 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         CGFloat y = accH / 2.0 + 2.0;
         if (y + 13.0 > accH - 2.0) y = MAX(0, accH - 15.0);
         frame = CGRectMake(x, y, w, 13.0);
+    }
+    // v9 HARD GUARD: the subtitle frame must lie FULLY inside the
+    // accessory's bounds. If it does not (wrong parent, wrong
+    // coordinate space, mis-identified title label), show NOTHING
+    // rather than a label in the wrong place.
+    if (!CGRectContainsRect(CGRectInset(accessory.bounds, -1, -1), frame) ||
+        CGRectGetWidth(frame) < 20.0) {
+        [self removeScrollCollapseSubtitle];
+        return;
     }
     label.frame = frame;
     label.availableWidth = CGRectGetWidth(frame);
@@ -1431,7 +1471,12 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         if ([sub isKindOfClass:[UILabel class]]) {
             UILabel *label = (UILabel *)sub;
             if (title.length > 0 && [label.text isEqualToString:title]) return label;
-            if (!fallback && label.text.length > 1 && label.frame.size.width > 40.0) {
+            // v9: the fallback only accepts a TITLE-sized label
+            // (>= 13pt — the accessory title is ~15pt). A ~10pt
+            // tab-bar item label ("推荐" / "探索" / "音乐库") can
+            // never be the anchor, even if one is found by mistake.
+            if (!fallback && label.text.length > 1 && label.frame.size.width > 40.0
+                && label.font.pointSize >= 13.0) {
                 fallback = label;
             }
         }
@@ -1563,6 +1608,12 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 - (UIView *)locateAccessoryFromView:(UIView *)view topContainer:(UIView *)topContainer includeHidden:(BOOL)includeHidden {
     for (UIView *sub in view.subviews) {
         if (!includeHidden && sub.hidden) continue;
+        // v9: NEVER descend into the tab bar. Its background view
+        // matches the accessory's geometry (bottom-anchored,
+        // ~50pt tall, full width) and used to be returned instead
+        // of the real accessory — which put the scrollCollapse
+        // subtitle over the tab bar's 探索 item (v8 bug).
+        if ([sub isKindOfClass:[UITabBar class]]) continue;
         if ([self viewLooksLikeAccessory:sub inContainer:topContainer]) return sub;
         UIView *deeper = [self locateAccessoryFromView:sub topContainer:topContainer includeHidden:includeHidden];
         if (deeper) return deeper;
@@ -1598,8 +1649,30 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     // so a minimized or differently-sized accessory is still found).
     if (frame.size.height < 30.0 || frame.size.height > 80.0) return NO;
     if (frame.size.width < container.bounds.size.width * 0.5) return NO;
+    // v9: a geometry match must also have mini-player CONTENT in
+    // its subtree — cover art (UIImageView) or a text label. The
+    // mini player always has both; a tab-bar background view,
+    // a toolbar or a banner has neither. This is what keeps the
+    // finder from returning a bare chrome view.
+    NSInteger budget = 300;
+    if (![self subtreeContainsImageOrLabel:view remaining:&budget]) return NO;
     // Prefer SwiftUI hosting views, but accept any view matching geometry.
     return YES;
+}
+
+/// Bounded subtree search for mini-player content: a cover-art
+/// image view (>= 20pt wide) or a text label. Used by the
+/// accessory finder so a bare background/toolbar view can never
+/// be mistaken for the mini player.
+- (BOOL)subtreeContainsImageOrLabel:(UIView *)view remaining:(NSInteger *)remaining {
+    if (!view || *remaining <= 0) return NO;
+    (*remaining)--;
+    if ([view isKindOfClass:[UIImageView class]] && view.bounds.size.width >= 20.0) return YES;
+    if ([view isKindOfClass:[UILabel class]] && ((UILabel *)view).text.length > 1) return YES;
+    for (UIView *sub in view.subviews) {
+        if ([self subtreeContainsImageOrLabel:sub remaining:remaining]) return YES;
+    }
+    return NO;
 }
 
 #pragma mark - Bar row (three separate elements, beta2 design)
@@ -1836,38 +1909,41 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     pan.delegate = self;
     [capsule addGestureRecognizer:pan];
 
-    // Long-press the capsule: switch the bar style (v3, in-app switcher).
-    // A dylib cannot add a control to the app's own SwiftUI Settings
-    // page, so this is the in-app way to change styles. The pan's tap
-    // is suppressed after a long-press (see suppressCapsuleTap).
-    UILongPressGestureRecognizer *longPress =
-        [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleCapsuleLongPress:)];
-    longPress.delegate = self;
-    [capsule addGestureRecognizer:longPress];
+    // Tap: open Now Playing. A DEDICATED tap recognizer (v9) — the
+    // pan's Ended branch used to infer a tap from "moved < 10pt",
+    // but a UIPanGestureRecognizer never begins on a tap that
+    // barely moves, so a real tap never reached openNowPlaying at
+    // all (v5–v8 all fixed the code AFTER the tap, while the tap
+    // itself never fired). The tap requires the pan to fail, so a
+    // drag still goes to the pan and a tap fires on lift.
+    // v9: the capsule long-press (style switcher) is DELETED at the
+    // user's request, so there is no long-press left on the capsule.
+    UITapGestureRecognizer *tap =
+        [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleCapsuleTap:)];
+    tap.delegate = self;
+    [tap requireGestureRecognizerToFail:pan];
+    [capsule addGestureRecognizer:tap];
 
     return capsule;
 }
 
-#pragma mark - Long-press style switcher (v3)
-
-/// Long-press the middle capsule: show the style picker. The flag
-/// stops the pan's tap (open Now Playing) from firing when the finger
-/// lifts after the long-press.
-- (void)handleCapsuleLongPress:(UILongPressGestureRecognizer *)press {
-    if (press.state != UIGestureRecognizerStateBegan) return;
-    self.suppressCapsuleTap = YES;
-    UIImpactFeedbackGenerator *gen =
-        [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
-    [gen prepare];
-    [gen impactOccurred];
-    [self presentPluginSettingsModally];
+/// Tap the middle capsule: open Now Playing. The tap point (window
+/// coordinates) is threaded through so the reveal route can
+/// hit-test the real native UI at the place the user touched.
+- (void)handleCapsuleTap:(UITapGestureRecognizer *)tap {
+    if (tap.state != UIGestureRecognizerStateEnded) return;
+    UIView *capsule = self.middleCapsule;
+    if (!capsule || !capsule.window) return;
+    CGPoint pointInWindow = [tap locationInView:capsule.window];
+    [self openNowPlayingAtPoint:pointInWindow];
 }
 
 /// Open the plugin settings page (the "x插件" second-level menu) as
-/// a modal sheet in its own navigation controller. Used by the
-/// long-press paths (capsule and native tab bar), where there is no
-/// Settings navigation stack to push onto. The page has a Done button
-/// (see CodaPluginSettingsViewController).
+/// a modal sheet in its own navigation controller. Used as the
+/// fallback when there is no Settings navigation stack to push onto
+/// (pushPluginSettingsFromSettingsVC) and by the Settings entry
+/// button when the Settings page cannot be found. The page has a
+/// Done button (see CodaPluginSettingsViewController).
 - (void)presentPluginSettingsModally {
     CodaPluginSettingsViewController *vc = [[CodaPluginSettingsViewController alloc] init];
     vc.navigationItem.leftBarButtonItem =
@@ -1880,9 +1956,8 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 }
 
 /// Push the plugin settings page onto the Settings page's navigation
-/// stack (the "x插件" nav-bar button and floating-pill paths). Falls
-/// back to the modal presentation when no navigation controller is
-/// available.
+/// stack (the "x插件" nav-bar button). Falls back to the modal
+/// presentation when no navigation controller is available.
 - (void)pushPluginSettingsFromSettingsVC:(UIViewController *)settingsVC {
     CodaPluginSettingsViewController *vc = [[CodaPluginSettingsViewController alloc] init];
     if (settingsVC.navigationController) {
@@ -2134,7 +2209,9 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 /// per drag, re-armed if the finger slides back), lift follows the
 /// finger (0.35x, max 20pt), commit on release only if still past the
 /// threshold. Horizontal flick: next/previous with a slide transition.
-/// A touch that barely moves is a tap: open Now Playing.
+/// v9: taps are NOT handled here any more — the dedicated
+/// UITapGestureRecognizer (handleCapsuleTap:) owns them, because a
+/// pan never begins on a tap that barely moves.
 - (void)handleCapsulePan:(UIPanGestureRecognizer *)pan {
     UIView *capsule = self.middleCapsule;
     if (!capsule) return;
@@ -2179,14 +2256,6 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
             } completion:nil];
             self.swipeUpHapticFired = NO;
 
-            // Long-press fired on this touch: the finger lifting now
-            // must not open Now Playing (the style picker is already up
-            // or was just dismissed). Clear the flag either way.
-            if (self.suppressCapsuleTap) {
-                self.suppressCapsuleTap = NO;
-                return;
-            }
-
             if (pan.state == UIGestureRecognizerStateCancelled) return;
 
             // Predicted end, like the fork's predictedEndTranslation.
@@ -2203,7 +2272,10 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
                     [self swipeTrackLeft:NO];
                     return;
                 }
-                // Small horizontal move: fall through to tap check below.
+                // Small horizontal move: not a swipe — the dedicated
+                // tap recognizer owns it (v9: the pan no longer
+                // infers a tap from "moved < 10pt", because a pan
+                // never begins on a tap that barely moves).
             } else {
                 // Swipe up: commit only if still past the threshold when
                 // the finger lifts; sliding back cancels the entry.
@@ -2211,10 +2283,6 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
                     [self swipeUpToExplore];
                     return;
                 }
-            }
-            // Barely moved: a tap. Open Now Playing.
-            if (MAX(fabs(horizontal), fabs(vertical)) < 10.0) {
-                [self openNowPlaying];
             }
             break;
         }
@@ -2348,8 +2416,17 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 /// located the accessory, and on the track area containing a
 /// UIControl. v8's route 0 removes both dependencies by revealing
 /// the native UI first.
-- (void)openNowPlaying {
-    if ([self openNowPlayingViaReveal]) return;
+///  v9 (self-check — see the v9 header note): the tap was never
+///  DETECTED, so all of the above was moot. The capsule now has a
+///  dedicated UITapGestureRecognizer (handleCapsuleTap:) that calls
+///  openNowPlayingAtPoint: with the tap's window point. Route 0
+///  below is reworked to hit-test the WINDOW at the accessory's
+///  track-summary point (converted to window coordinates) with
+///  UIKit's real hitTest — the real front-to-back order — instead
+///  of hit-testing the accessory's own subtree. The older routes
+///  remain as fallbacks.
+- (void)openNowPlayingAtPoint:(CGPoint)pointInWindow {
+    if ([self openNowPlayingViaRevealAtPoint:pointInWindow]) return;
     if ([self openNowPlayingViaHitTest]) return;
     if ([self openNowPlayingViaTapGesture]) return;
     if ([self openNowPlayingViaWidestAccessoryButton]) return;
@@ -2396,25 +2473,30 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     return nil;
 }
 
-/// Route 0 (v8, main route): REVEAL AND TRIGGER. The v7 routes
-/// all depend on ensureAccessoryView having located the accessory
-/// earlier — and on the track area containing a UIControl. This
-/// route does not: on tap it briefly restores the native UI in
-/// place (unhides the tab bar, sets the accessory alpha back to 1,
-/// hides the plugin's own capsule), forces layout, then locates
-/// the accessory FRESH and hit-tests it with UIKit's real hitTest
-/// (which works now that alpha is 1 and the capsule is out of the
-/// way), presses the UIControl / fires the tap gesture / activates
-/// the widest button, and restores everything synchronously in the
-/// same run-loop turn — no redraw happens in between, so the tab
-/// bar never visibly flashes. If the trigger opens Now Playing,
-/// the sheet covers the restored UI; refreshBarVisibility hides
-/// the capsule while the modal is up. Every path restores the
-/// plugin's UI, success or failure, so a failed attempt leaves
-/// Safari mode exactly as it was.
-- (BOOL)openNowPlayingViaReveal {
+/// Route 0 (v9, main route): REVEAL AND WINDOW HIT-TEST. On tap it
+/// briefly restores the native UI in place (unhides the tab bar,
+/// sets the accessory alpha back to 1, hides the plugin's own
+/// capsule), forces layout, then locates the accessory FRESH and
+/// hit-tests the WINDOW at the accessory's track-summary point
+/// with UIKit's real hitTest (which works now that alpha is 1 and
+/// the capsule is out of the way), presses the UIControl / fires
+/// the tap gesture / activates the widest button, and restores
+/// everything synchronously in the same run-loop turn — no redraw
+/// happens in between, so the tab bar never visibly flashes.
+/// Hit-testing the WINDOW (not the accessory's own subtree) is
+/// the v9 change: it respects the real front-to-back order, so
+/// the hit lands on the app's own track button even when the
+/// accessory's subtree walk would miss it. The point used is the
+/// user's own tap point when it falls inside the accessory,
+/// otherwise the accessory's 25%-width track-summary point. If
+/// the trigger opens Now Playing, the sheet covers the restored
+/// UI; refreshBarVisibility hides the capsule while the modal is
+/// up. Every path restores the plugin's UI, success or failure,
+/// so a failed attempt leaves Safari mode exactly as it was.
+- (BOOL)openNowPlayingViaRevealAtPoint:(CGPoint)pointInWindow {
     UITabBarController *tabs = self.tabBarController;
-    if (!tabs || !tabs.view) return NO;
+    UIWindow *window = tabs.view.window;
+    if (!tabs || !tabs.view || !window) return NO;
 
     // Save the plugin's UI state so every path can restore it.
     BOOL tabBarWasHidden = CodaIsTabBarHidden(tabs);
@@ -2435,9 +2517,7 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     [tabs.view layoutIfNeeded];
 
     // Locate the accessory FRESH (it may have re-appeared with the
-    // tab bar) and hit-test it with UIKit's real hitTest — alpha is
-    // 1 now, so it works, and the capsule is hidden so it cannot
-    // intercept the point.
+    // tab bar) and hit-test the WINDOW at its track-summary point.
     BOOL triggered = NO;
     UIView *accessory = [self locateAccessoryInView:tabs.view];
     if (accessory) {
@@ -2447,11 +2527,21 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         CGFloat w = accessory.bounds.size.width;
         CGFloat h = accessory.bounds.size.height;
         if (w > 0 && h > 0) {
-            CGPoint point = CGPointMake(w * 0.25, h * 0.5);
-            UIView *hit = [accessory hitTest:point withEvent:nil];
+            // The user's own tap point when it falls inside the
+            // accessory; otherwise the 25%-width track-summary
+            // point (the capsule sits lower than the accessory
+            // once the tab bar is back, so the tap point is
+            // usually outside it — the 25% point is the safe one).
+            CGPoint trackPoint = [accessory convertPoint:CGPointMake(w * 0.25, h * 0.5) toView:window];
+            CGPoint tapInAccessory = [window convertPoint:pointInWindow toView:accessory];
+            if (tapInAccessory.x > 0 && tapInAccessory.x < w * 0.7 &&
+                tapInAccessory.y > 0 && tapInAccessory.y < h) {
+                trackPoint = pointInWindow;
+            }
+            UIView *hit = [window hitTest:trackPoint withEvent:nil];
             // Walk up to the nearest UIControl and press it.
             UIView *v = hit;
-            while (v && v != accessory.superview) {
+            while (v && v != window) {
                 if ([v isKindOfClass:[UIControl class]]) {
                     UIControl *control = (UIControl *)v;
                     if (control.enabled) {
