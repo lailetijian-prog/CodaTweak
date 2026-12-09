@@ -540,6 +540,55 @@
 ///  rebuilds the accessory; removal is always one step behind),
 ///  so the Safari bar still overlapped.
 ///
+///  v18 fix (2026-12-09, user report on v17 — bottom overlap is
+///  GONE, but two cold-start issues remain, both when the app is
+///  first opened and nothing has played yet):
+///   1. The capsule shows PLAYING (pause icon) on cold start,
+///      but nothing is playing — it should show NOT PLAYING
+///      (play triangle). Diagnosis: the play/pause icon in
+///      refreshNowPlaying came only from the MPNowPlayingInfoCenter
+///      playback rate, and that rate is STALE on cold start — the
+///      last session's now-playing info survives in the system
+///      info center with rate 1.0 even though nothing is playing
+///      in this session. The capsule starts as play.fill, then
+///      the first 1s timer tick flips it to pause.fill from the
+///      stale rate. Fix: read PlayerService.isPlaying (runtime-
+///      resolved getter, same pattern as togglePlayPause — symbol
+///      verified in beta1 and beta3) as the ground truth for the
+///      icon; fall back to the info-center rate only when it
+///      cannot be read. The getter is resolved separately from
+///      the playback addresses, so a missing isPlaying never
+///      disables direct playback, and a missing playback address
+///      never forces the stale rate.
+///   2. Tapping the capsule on cold start (nothing played) does
+///      NOT open Now Playing. Diagnosis: every tap route goes
+///      through locateAccessoryInView, whose content check needs
+///      cover art or a title label in the accessory's subtree —
+///      on cold start the accessory is an EMPTY bar (no cover,
+///      no title), so the locator returns nil and all routes
+///      die. The accessory DOES exist on cold start (v17's
+///      frame sweep hides it), it just has no content. Fix: the
+///      reveal route (route 0) falls back to a GEOMETRY-ONLY
+///      locate when the content-check locate fails — same
+///      bottom-anchored 30–80pt tall, ≥ 50% wide rules, same
+///      UITabBar-subtree skip (so the tab-bar background can
+///      never be returned), plus one safety check that needs no
+///      content: the view must contain a UIControl or a
+///      UITapGestureRecognizer in its subtree (the accessory's
+///      track area is tappable — that is what the tap has to
+///      trigger; a bare chrome view has neither). The fallback
+///      is used ONLY in the reveal route, never in playback
+///      control (a wrong view there would press the wrong
+///      button). Also: when the accessory was unknown before
+///      the reveal (cold start, never located), the restore
+///      used to leave it at alpha 1 (no saved alpha to put
+///      back) — now it puts it back to alpha 0 in Safari mode
+///      instead of flashing the long bar until the next
+///      heartbeat sweep.
+///  v17's bottom-region sweep, beta3 entry, scrollCollapse,
+///  playback control, orientation split and dismissal
+///  transition are untouched.
+///
 //  STYLE SWITCHING (v9) — two ways:
 //   - "x插件" entry on the Settings page nav bar (left) → second-level
 //     settings page (pushed). This is the main entry.
@@ -669,6 +718,11 @@ static const char * const kPlayerServicePreviousSymbol = "_$s8CodaCore13PlayerSe
 static const char * const kPlayerServiceNextPrefix = "_$s8CodaCore13PlayerServiceC";
 static const char * const kPlayerServiceNextContains = "advanceToNext";
 static const char * const kPlayerServiceNextSuffix = "13userInitiatedySb_tF";
+// v18: PlayerService.isPlaying getter (ground truth for the
+// play/pause icon — the info-center rate is stale on cold start).
+// Verified present in both beta1 (0x1004b1400) and beta3
+// (0x100572c48) symbol tables.
+static const char * const kPlayerServiceIsPlayingSymbol = "_$s8CodaCore13PlayerServiceC9isPlayingSbvg";
 
 // Build-15 fallback VM addresses (image base 0x100000000), verified
 // from the Mach-O symtab and disassembly (see ANALYSIS.md). ONLY valid
@@ -680,6 +734,7 @@ static const uintptr_t kPlayerServiceStorageVMAddr = 0x100ea6850ULL; // ACvpZ
 static const uintptr_t kPlayerTogglePlayPauseVMAddr = 0x1004b156cULL;
 static const uintptr_t kPlayerPreviousVMAddr       = 0x1004b1fa0ULL;
 static const uintptr_t kPlayerAdvanceNextVMAddr    = 0x1004c271cULL; // advanceToNext(userInitiated:)
+static const uintptr_t kPlayerServiceIsPlayingVMAddr = 0x1004b1400ULL; // v18: isPlaying getter (beta1)
 
 // Geometry, measured from Apple Music's collapsed bar (beta2, build 23).
 static const CGFloat kBarHeight = 49.0;          // middle capsule height
@@ -732,6 +787,7 @@ static UIVisualEffect *CodaGlassEffect(void) {
 
 typedef void (*CodaPlayerVoidFn)(id);
 typedef void (*CodaPlayerBoolFn)(id, BOOL);
+typedef BOOL (*CodaPlayerBoolGetterFn)(id); // v18: Swift Bool getter (isPlaying)
 
 /// Resolved runtime addresses (vmaddr + slide). 0 = not resolved.
 static uintptr_t gPlayerStorageAddr = 0;
@@ -740,6 +796,14 @@ static uintptr_t gPlayerPreviousAddr = 0;
 static uintptr_t gPlayerAdvanceNextAddr = 0;
 static BOOL gPlayerAddressesResolved = NO;
 static BOOL gDirectPlaybackAvailable = NO;
+
+// v18: PlayerService.isPlaying getter address. Resolved separately
+// from the playback addresses (see CodaResolvePlayerIsPlaying): the
+// icon must never depend on toggle/previous/next resolving, and a
+// missing isPlaying must never disable direct playback.
+static uintptr_t gPlayerIsPlayingAddr = 0;
+static BOOL gPlayerIsPlayingResolved = NO;
+static BOOL gPlayerIsPlayingAvailable = NO;
 
 /// Convert a Mach-O file offset to a pointer into the mapped image:
 /// find the segment whose file range contains the offset and translate
@@ -984,6 +1048,56 @@ static void CodaPlayerCallBool(uintptr_t runtimeAddr, id svc, BOOL arg) {
     CodaPlayerBoolFn fn = (CodaPlayerBoolFn)runtimeAddr;
     if (!fn) return;
     fn(svc, arg);
+}
+
+/// v18: resolve the PlayerService.isPlaying getter, once. Same
+/// pattern as the playback methods (runtime symbol lookup first,
+/// validated to be real code in __TEXT; build-15 hard-coded
+/// address only when the running build really is build 15), but
+/// kept SEPARATE from CodaResolvePlayerAddresses: a missing
+/// isPlaying must never disable direct playback, and a missing
+/// playback address must never force the icon back to the stale
+/// info-center rate. Safe to call on any thread; the result is
+/// cached. The actual call happens on the main thread
+/// (PlayerService is @MainActor).
+static BOOL CodaResolvePlayerIsPlaying(void) {
+    if (gPlayerIsPlayingResolved) return gPlayerIsPlayingAvailable;
+    gPlayerIsPlayingResolved = YES;
+    uintptr_t addr = CodaLookupSymbolInMainBinary(kPlayerServiceIsPlayingSymbol);
+    if (addr && CodaAddressIsInTextSegment(addr)) {
+        gPlayerIsPlayingAddr = addr;
+        gPlayerIsPlayingAvailable = YES;
+        return YES;
+    }
+    NSString *version = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"];
+    if ([version isEqualToString:kCodaBundleVersion] && kPlayerServiceIsPlayingVMAddr != 0) {
+        uintptr_t slide = (uintptr_t)_dyld_get_image_vmaddr_slide(0);
+        uintptr_t fb = kPlayerServiceIsPlayingVMAddr + slide;
+        if (CodaAddressIsInTextSegment(fb)) {
+            gPlayerIsPlayingAddr = fb;
+            gPlayerIsPlayingAvailable = YES;
+            return YES;
+        }
+    }
+    return NO;
+}
+
+/// v18: PlayerService.isPlaying, or nil when it cannot be read
+/// (getter address did not resolve, singleton not initialised yet,
+/// or not on the main thread — PlayerService is @MainActor). The
+/// getter is a plain Swift Bool property accessor (self in x0,
+/// Bool in x0), same call shape as togglePlayPause. Nil means
+/// "unknown": the caller must fall back to the info-center rate,
+/// never assume a value.
+static NSNumber *CodaPlayerServiceIsPlayingNumber(void) {
+    if (![NSThread isMainThread]) return nil;
+    if (!CodaResolvePlayerIsPlaying()) return nil;
+    if (!CodaResolvePlayerAddresses()) return nil; // need the singleton storage
+    id svc = CodaPlayerServiceInstance();
+    if (!svc || gPlayerIsPlayingAddr == 0) return nil;
+    CodaPlayerBoolGetterFn fn = (CodaPlayerBoolGetterFn)gPlayerIsPlayingAddr;
+    if (!fn) return nil;
+    return [NSNumber numberWithBool:fn(svc)];
 }
 
 #pragma mark - iOS 26 tab-bar hiding (runtime, no compile-time reference)
@@ -1923,6 +2037,24 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 }
 
 - (BOOL)viewLooksLikeAccessory:(UIView *)view inContainer:(UIView *)container {
+    if (![self viewLooksLikeAccessoryGeometry:view inContainer:container]) return NO;
+    // v9: a geometry match must also have mini-player CONTENT in
+    // its subtree — cover art (UIImageView) or a text label. The
+    // mini player always has both; a tab-bar background view,
+    // a toolbar or a banner has neither. This is what keeps the
+    // finder from returning a bare chrome view.
+    NSInteger budget = 300;
+    if (![self subtreeContainsImageOrLabel:view remaining:&budget]) return NO;
+    // Prefer SwiftUI hosting views, but accept any view matching geometry.
+    return YES;
+}
+
+/// Geometry half of viewLooksLikeAccessory, without the content
+/// check. (v18: the tap-to-open geometry fallback uses this —
+/// on cold start the accessory is an empty bar with no cover or
+/// title, so the content check fails, but its geometry is still
+/// the mini-player's geometry.)
+- (BOOL)viewLooksLikeAccessoryGeometry:(UIView *)view inContainer:(UIView *)container {
     if ([view isKindOfClass:[UITabBar class]]) return NO;
     // Skip the full-size content container.
     if (fabs(view.bounds.size.width - container.bounds.size.width) < 1.0 &&
@@ -1937,14 +2069,6 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     // so a minimized or differently-sized accessory is still found).
     if (frame.size.height < 30.0 || frame.size.height > 80.0) return NO;
     if (frame.size.width < container.bounds.size.width * 0.5) return NO;
-    // v9: a geometry match must also have mini-player CONTENT in
-    // its subtree — cover art (UIImageView) or a text label. The
-    // mini player always has both; a tab-bar background view,
-    // a toolbar or a banner has neither. This is what keeps the
-    // finder from returning a bare chrome view.
-    NSInteger budget = 300;
-    if (![self subtreeContainsImageOrLabel:view remaining:&budget]) return NO;
-    // Prefer SwiftUI hosting views, but accept any view matching geometry.
     return YES;
 }
 
@@ -1959,6 +2083,71 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     if ([view isKindOfClass:[UILabel class]] && ((UILabel *)view).text.length > 1) return YES;
     for (UIView *sub in view.subviews) {
         if ([self subtreeContainsImageOrLabel:sub remaining:remaining]) return YES;
+    }
+    return NO;
+}
+
+/// v18: geometry-only accessory locate, for the tap-to-open reveal
+/// route on cold start with nothing playing. The content-check
+/// locator (locateAccessoryInView) needs cover art or a title label
+/// in the accessory's subtree; on cold start the accessory is an
+/// empty bar — no cover, no title — so the content check fails and
+/// every tap route dies (they all go through locateAccessoryInView
+/// / ensureAccessoryView). This fallback matches geometry only
+/// (same rules as viewLooksLikeAccessoryGeometry, same UITabBar-
+/// subtree skip so the tab-bar background can never be returned),
+/// plus one safety check that needs no content: the view must
+/// contain a UIControl or a UITapGestureRecognizer somewhere in
+/// its subtree — the accessory's track area is tappable in the
+/// official app (that is what the tap has to trigger), while a
+/// bare background/toolbar/chrome view has neither. Two passes
+/// like the main locator (visible first, then including hidden —
+/// the accessory is alpha 0 in Safari mode). Used ONLY in the
+/// reveal route, never in playback control: a wrong view there
+/// would press the wrong button.
+- (UIView *)locateAccessoryByGeometryInView:(UIView *)container {
+    if (!container || container.bounds.size.height <= 0) return nil;
+    UIView *found = [self locateAccessoryByGeometryFromView:container topContainer:container includeHidden:NO];
+    if (found) return found;
+    return [self locateAccessoryByGeometryFromView:container topContainer:container includeHidden:YES];
+}
+
+- (UIView *)locateAccessoryByGeometryFromView:(UIView *)view topContainer:(UIView *)topContainer includeHidden:(BOOL)includeHidden {
+    for (UIView *sub in view.subviews) {
+        if (!includeHidden && sub.hidden) continue;
+        // Same skip as the main locator: never descend into the
+        // tab bar — its background matches the geometry.
+        if ([sub isKindOfClass:[UITabBar class]]) continue;
+        if ([self viewLooksLikeAccessoryGeometry:sub inContainer:topContainer] &&
+            [self subtreeContainsControlOrTapGesture:sub]) return sub;
+        UIView *deeper = [self locateAccessoryByGeometryFromView:sub topContainer:topContainer includeHidden:includeHidden];
+        if (deeper) return deeper;
+    }
+    return nil;
+}
+
+/// Bounded subtree search for something tappable: a UIControl or a
+/// UITapGestureRecognizer. The accessory's track area is tappable
+/// (that is what the reveal route has to trigger); a bare
+/// background/toolbar view has neither, so this keeps the
+/// geometry-only fallback from returning chrome. No content
+/// (cover/title) is needed — an empty accessory on cold start is
+/// still tappable.
+- (BOOL)subtreeContainsControlOrTapGesture:(UIView *)view {
+    if (!view) return NO;
+    NSInteger budget = 300;
+    return [self subtreeContainsControlOrTapGesture:view remaining:&budget];
+}
+
+- (BOOL)subtreeContainsControlOrTapGesture:(UIView *)view remaining:(NSInteger *)remaining {
+    if (!view || *remaining <= 0) return NO;
+    (*remaining)--;
+    if ([view isKindOfClass:[UIControl class]]) return YES;
+    for (UIGestureRecognizer *gr in view.gestureRecognizers) {
+        if ([gr isKindOfClass:[UITapGestureRecognizer class]] && gr.enabled) return YES;
+    }
+    for (UIView *sub in view.subviews) {
+        if ([self subtreeContainsControlOrTapGesture:sub remaining:remaining]) return YES;
     }
     return NO;
 }
@@ -3252,6 +3441,14 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     // tab bar) and hit-test the WINDOW at its track-summary point.
     BOOL triggered = NO;
     UIView *accessory = [self locateAccessoryInView:tabs.view];
+    if (!accessory) {
+        // v18: cold start, nothing has played yet — the accessory
+        // is an empty bar (no cover, no title), so the content
+        // check above fails. Fall back to geometry + tappability
+        // only; the track area is still tappable even with no
+        // content, and that is what the tap has to trigger.
+        accessory = [self locateAccessoryByGeometryInView:tabs.view];
+    }
     if (accessory) {
         self.accessoryView = accessory;
         accessory.hidden = NO;
@@ -3297,7 +3494,17 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     if (tabBarWasHidden) CodaSetTabBarHidden(tabs, YES);
     if (self.accessoryView) {
         self.accessoryView.hidden = accessoryWasHidden;
-        if (accessoryAlpha >= 0) self.accessoryView.alpha = accessoryAlpha;
+        if (accessoryAlpha >= 0) {
+            self.accessoryView.alpha = accessoryAlpha;
+        } else {
+            // v18: the accessory was unknown before this reveal
+            // (cold start, never located — no saved alpha to put
+            // back). This route only runs from the Safari capsule
+            // tap, so Safari mode is in force: put the accessory
+            // back to alpha 0 instead of leaving it at alpha 1
+            // until the next heartbeat sweep hides it again.
+            self.accessoryView.alpha = 0;
+        }
     }
     if (self.barHost) self.barHost.hidden = capsuleWasHidden;
     return triggered;
@@ -3684,6 +3891,15 @@ static void collectAccessibleElementsInView(UIView *view,
     }
     NSNumber *rate = info[MPNowPlayingInfoPropertyPlaybackRate];
     BOOL playing = rate && [rate doubleValue] > 0.0;
+    // v18: prefer the app's own player state. The info-center rate
+    // is stale on cold start — the last session's now-playing info
+    // survives in the system info center with rate 1.0 even though
+    // nothing is playing in this session — which made the capsule
+    // show "playing" (pause icon) before any music had played.
+    // PlayerService.isPlaying is the ground truth; fall back to
+    // the rate only when it cannot be read.
+    NSNumber *realPlaying = CodaPlayerServiceIsPlayingNumber();
+    if (realPlaying) playing = [realPlaying boolValue];
     NSString *symbol = playing ? @"pause.fill" : @"play.fill";
     [self.playPauseButton setImage:[UIImage systemImageNamed:symbol]
                           forState:UIControlStateNormal];

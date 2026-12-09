@@ -2,7 +2,7 @@
 
 目标：官方 Coda **0.1.6-beta1（build 15）**，bundle `wow.caicai.coda`，最低 iOS 16.0。不越狱：dylib 在打包时注入 IPA，安装时整个包重新签名（AltStore/SideStore）。
 
-## 状态（2026-12-09，v17 已重写，待 CI 编译）
+## 状态（2026-12-09，v18 已重写，待 CI 编译）
 
 - [x] 分析（`ANALYSIS.md`）——可行（带条件）。
 - [x] **地址验证（独立复核）**——所有 PlayerService 地址都用本地解析器从 Mach-O 符号表重新推导，并经反汇编确认。分析里有一处错误，已纠正（见下）。
@@ -37,7 +37,9 @@
 - [x] **v16 已重写**：从 v15 出发、只修冷启动/心跳这条路——心跳检测到重叠还看得见时，清掉可能被污染的缓存、跑一次完整 Safari 重应用（见下节）。藏法本身还是 v9 的，beta3 入口还是 v15 的，一行没动。
 - [x] **v16 dylib 已编译并交付（2026-12-09）**，但真机上报：冷启动还是重叠，转横屏才能消除，偶尔点播放也能消除（见“v16 的冷启动重叠 + v17 的 1 项修复”）。
 - [x] **v17 已重写**：从 v16 出发、只修 Safari 底部重叠——不再依赖定位器认 accessory，改成底部区域按 frame 粗筛、全部藏掉（见下节）。beta3 入口、滚动收缩、播放控制、横竖屏分流、退出播放页过渡，一行没动。
-- [ ] CI 编译 v17 dylib（macos-15）。
+- [x] **v17 dylib 已编译并交付（2026-12-09）**，用户确认：**底部已经没有重叠了**，很不错了。但真机上报 2 个冷启动问题（见“v17 的冷启动 2 个问题 + v18 的 2 项修复”）。
+- [x] **v18 已重写**：从 v17 出发、只修冷启动 2 个问题——胶囊播放状态改读 PlayerService.isPlaying（真值）、点胶囊进播放页在冷启动时加几何兜底定位（见下节）。v17 的底部扫法、beta3 入口、滚动收缩、播放控制、横竖屏分流、退出播放页过渡，一行没动。
+- [ ] CI 编译 v18 dylib（macos-15）。
 - [ ] 真机验证（清单见“安装（给用户）”一节）。
 - [ ] 注入由用户自己做（不代劳）。
 
@@ -529,6 +531,41 @@ v9 到 v16 的藏法都是“先认出哪一个是 accessory，再把它藏起�
 - **没动的东西**：`hideAccessory` / `locateAccessoryInView` 本身一行没动，留着当定位路——点胶囊进播放页的 reveal 路径和无障碍播放控制靠它找 accessory（功能），扫法只管视觉上的藏；v16 的可见重叠检测留着当兜底；beta3 入口、滚动收缩、播放控制、横竖屏分流、退出播放页过渡，一行没动。3000 节点预算，扫法不卡主线程。
 
 **自检**：括号平衡（`{`/`}` 391/391、`(`/`)` 1514/1514、`[`/`]` 675/675）；v16→v17 的 diff 只有文件头 v17 说明、`hiddenBottomViews` 属性、`maintainSafariBar` 末尾的扫法调用、`restoreStockBar` / `removePluginBar` 的恢复调用、四个新方法这几处，**零删除**；新代码里没有 `removeFromSuperview` / `collectAccessories` / `removedAccessory`；扫法只搜 `tabs.view`，不搜 host window，绝不会撞上插件自己的 barHost（v13 的教训）。
+
+## v17 的冷启动 2 个问题 + v18 的 2 项修复（2026-12-09，用户试 v17 后反馈）
+
+### 用户反馈
+
+v17：**已经很不错了，底部已经没有重叠了**。但还有两个问题，都是第一次进程序、没放音乐的时候：
+
+1. Safari 样式的底栏播放器（中间胶囊）显示的是**播放状态**（暂停图标），应该是**未播放状态**（播放三角）。
+2. 第一次进来、没放音乐的时候，**单击中间胶囊进不了播放页**。
+
+### 诊断 1：冷启动播放状态显示错了
+
+胶囊的播放/暂停图标只来自 `refreshNowPlaying` 里读的 `MPNowPlayingInfoCenter` 播放速率（`rate > 0` = 播放中）。这个速率在冷启动是**陈旧的**：上一次会话的 now-playing 信息会留在系统 info center 里，速率 1.0，即使这次会话根本没放音乐。胶囊创建时图标是对的（`play.fill`），但 1 秒定时器第一次跑 `refreshNowPlaying` 就被陈旧速率翻成了 `pause.fill`。官方 App 自己的 mini player 不会错，因为它直接读自己 PlayerService 的状态。
+
+### 修法 1：播放状态改读 PlayerService.isPlaying（真值）
+
+- `PlayerService.isPlaying`（`@Published`）就是 App 自己的播放状态，冷启动没放音乐时是 NO。它的 getter 符号 `_$s8CodaCore13PlayerServiceC9isPlayingSbvg` 已在 beta1（`0x1004b1400`）和 beta3（`0x100572c48`）的符号表里核实存在，是真实函数、没被内联掉。
+- 按 `togglePlayPause` 同一套办法运行时解析：符号表查找 + `__TEXT` 校验，build-15 硬编码地址（`0x1004b1400`）只在 `CFBundleVersion == "15"` 时作兜底。单独解析、单独缓存，和播放控制的四个地址分开——isPlaying 解析不到**绝不**影响直接播放，播放地址解析不到也**绝不**逼图标回到陈旧速率。
+- `refreshNowPlaying` 里：先按原来的速率算一次，再用 `CodaPlayerServiceIsPlayingNumber()` 的结果覆盖（读不到就返回 nil、保持速率判断，绝不瞎猜）。调用只在主线程（PlayerService 是 `@MainActor`；定时器本来就在主线程跑）。
+
+### 诊断 2：冷启动没放音乐时点胶囊进不了播放页
+
+点胶囊的四条路全都经过 `locateAccessoryInView`，它的内容校验要求 accessory 子树里有封面图（≥ 20pt）或有文字的标签。冷启动没放音乐时，accessory 是个**空条**——没有封面、没有歌名——内容校验直接失败，定位返回 nil，四条路全死。accessory 本身是存在的（v17 的 frame 扫法在冷启动能把它藏掉，说明它在层级里），只是没有内容。
+
+### 修法 2：reveal 路加几何兜底定位（只用在点按这条路）
+
+- `openNowPlayingViaRevealAtPoint`（主路）里，内容校验定位不到时，退回到 `locateAccessoryByGeometryInView`：只按几何找（底部贴边、30–80pt 高、宽 ≥ 容器一半，和 `viewLooksLikeAccessory` 同一套几何规则，抽成了 `viewLooksLikeAccessoryGeometry`，主定位器行为一字没变），同样跳过整个 UITabBar 子树（tab 栏背景永远不会被当成 accessory），再加一个**不需要内容**的安全检查——子树里必须有 UIControl 或 UITapGestureRecognizer（accessory 的曲名区本来就是可点的，点按要触发的就是它；光秃秃的背景/工具条什么都没有）。两遍查找（先可见、再含隐藏），和主定位器一样。
+- 兜底**只用在 reveal 路**，绝不进播放控制（`ensureAccessoryView` 不动）：播控按错按钮的代价比点按进不了播放页大得多。
+- 顺带修一个冷启动才有的小毛病：reveal 之前 accessory 从没被定位过（`accessoryView` 是 nil），恢复时没有保存过的 alpha 可放回去，旧代码就把它留在 alpha 1，直到下一次心跳扫法才重新藏掉——点一下失败会闪一下长条。现在恢复时直接放回 alpha 0（这条路只从 Safari 胶囊点按触发，Safari 档下 alpha 0 就是对的）。
+
+### 没动的东西
+
+v17 的底部区域扫法、beta3 入口、滚动收缩、播放控制（顺序和地址都不动）、横竖屏分流、退出播放页过渡，一行没动。`hideAccessory` / `locateAccessoryInView` 本身一行没动（主定位器只做了几何抽取，行为不变）。
+
+**自检**：括号平衡（`{`/`}` 407/407、`(`/`)` 1604/1604、`[`/`]` 696/696）；v17→v18 的 diff 只有文件头 v18 说明、isPlaying 符号常量 + VM 兜底地址、Bool getter 类型 + 三个全局量、isPlaying 解析 + 读取两个函数、`refreshNowPlaying` 里的真值覆盖、`viewLooksLikeAccessory` 的几何抽取、几何兜底定位器四个方法、reveal 路的兜底调用 + 恢复时 alpha 0 这几处；主定位器、播控、扫法、入口一行没动；新代码里没有 `removeFromSuperview` / `collectAccessories`。
 
 ## v2 的底部灰带问题（已确认，v3 已修掉）
 
