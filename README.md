@@ -2,7 +2,7 @@
 
 目标：官方 Coda **0.1.6-beta1（build 15）**，bundle `wow.caicai.coda`，最低 iOS 16.0。不越狱：dylib 在打包时注入 IPA，安装时整个包重新签名（AltStore/SideStore）。
 
-## 状态（2026-12-09，v8 已重写，待 CI 编译）
+## 状态（2026-12-09，v10 已重写，待 CI 编译）
 
 - [x] 分析（`ANALYSIS.md`）——可行（带条件）。
 - [x] **地址验证（独立复核）**——所有 PlayerService 地址都用本地解析器从 Mach-O 符号表重新推导，并经反汇编确认。分析里有一处错误，已纠正（见下）。
@@ -24,7 +24,9 @@
 - [x] **v8 已重写**：滚动收缩持续维持 + 叠“歌手 · 专辑”小字、点胶囊进播放页改“先恢复再触发”（见下节）。
 - [x] **v8 dylib 已编译并交付（2026-12-09）**，但真机上报 2 个问题（见“v9 的 2 项修复”；截图为证）。
 - [x] **v9 已重写**：小字位置修对（查找不再认 tab 栏 + 位置硬校验）、点胶囊进播放页彻底自检（加专用点按手势）、长按出插件设置整个删掉（见下节）。
-- [ ] CI 编译 v9 dylib（macos-15）。
+- [x] **v9 dylib 已编译并交付（2026-12-09）**，但真机上报 3 个问题（见“v10 的 3 项修复”；截图为证）。
+- [x] **v10 已重写**：滚动收缩档拆干净 + 心跳守卫、小字叠加整个取消、只改竖屏（横屏不动、旋转先复位再应用）、关闭播放页时 Safari 底栏立即出现（见下节）。
+- [ ] CI 编译 v10 dylib（macos-15）。
 - [ ] 真机验证（清单见“安装（给用户）”一节）。
 - [ ] 注入由用户自己做（不代劳）。
 
@@ -122,7 +124,7 @@ v3 之前是“滚动收缩按原始档处理（不实现）”，v4 实现了�
 
 推演：切到滚动收缩档时，`applyCurrentStyle` 调 `restoreStockBar`，把 accessory 的 transform 还原回原位（`CGAffineTransformIdentity`）、把插件自己的三个胶囊拆掉、停掉 Now Playing 定时器——官方的 mini player accessory 被**原样恢复**，插件从没改过它的内容。插件改不了官方 SwiftUI accessory 里显示什么（那是编译进主程序的 SwiftUI 视图），所以滚动收缩档的小字就是官方 App 本来渲染的那个；自检能保证的是插件恢复 accessory 时不把它压住、不把它藏起来。
 
-**v8 更新（2026-12-09，用户反馈）**：官方 App 自己的 accessory 实际上没有显示“歌手 · 专辑”小字，所以 v8 改成插件自己叠一个小字标签上去（见“v8 的 2 项修复”第 1b 节）——v5 这里的“原样恢复”结论不再够用，滚动收缩档的小字现在由插件的叠加标签提供。
+**v10 已取消（2026-12-09，用户反馈）**：滚动收缩档的小字老是错位，用户说“小字不要了”，v10 已把小字叠加逻辑整个删掉（`refreshScrollCollapseSubtitle` / `removeScrollCollapseSubtitle` / `titleLabelInView` / `coverRightEdgeInView` 全部删除）。滚动收缩档下屏幕上就是 100% 的原生 App，插件不往 accessory 上叠任何东西。以下 1b 节只留作历史记录。
 
 插件自己的胶囊（Safari 档）的小字一直有：歌名 + “歌手 · 专辑”（从 `MPNowPlayingInfoCenter` 读歌手和专辑名，两者都有就“歌手 · 专辑”，只有一个就只显示那个，两个都没有显示“Coda”），过长时横向滚动（跑马灯）。
 
@@ -241,6 +243,8 @@ v3 之前是“滚动收缩按原始档处理（不实现）”，v4 实现了�
 
 ### 1. 滚动收缩样式对了，但只有切过去那一次能收缩，后面就收不了了；还要加小字“歌手 · 专辑”显示
 
+> **v10 已取消小字**：下面 1b 节的小字叠加逻辑已在 v10 整个删掉（用户说“小字不要了，老是错位”）。滚动收缩档下不再叠任何小字，屏幕上就是 100% 原生 App。1b 节只留作历史记录。
+
 **1a. 只生效一次的原因**：v7 只在切档那一刻设了一次 `tabBarMinimizeBehavior = .onScrollDown`。App 自己的 SwiftUI 重新渲染（切页面、切歌、界面刷新）之后，会把 tab 栏控制器的这个值改回去，插件没有再补回来，所以第一次能收、后面再滑就收不了了。
 
 **v8 修法——持续维持**：滚动收缩档下不再只设一次。1 秒心跳（设置入口轮询那个定时器）和每次页面出现（`viewDidAppear` 检查点）都会跑 `maintainScrollCollapse`：只要当前档是滚动收缩，就读一遍现在的 `tabBarMinimizeBehavior`（运行时调 getter，iOS 26 才有），不是 `.onScrollDown` 就重新设成 `.onScrollDown`；已经是这个值就不重复设。其他档切过去时 `applyCurrentStyle` 照常设回 `.never`，心跳不会在背后把它改回去。
@@ -299,6 +303,41 @@ v3 之前是“滚动收缩按原始档处理（不实现）”，v4 实现了�
 - **长按整个删掉**：胶囊长按和原生 tab 栏长按都删了（手势、处理方法、安装方法、`suppressCapsuleTap` 标志全清）。入口只剩两条：设置页左上角“x插件”按钮，和系统设置 → Coda → 底栏样式。
 
 **自检结论**：点胶囊 → 点按手势触发（pan 已失败）→ `handleCapsuleTap:` → `openNowPlayingAtPoint:` → `openNowPlayingViaRevealAtPoint:`（恢复原生界面 → 重新定位 accessory → 窗口 hitTest 命中曲名区 UIControl → `sendActionsForControlEvents` → 同步恢复）。没有任何地址调用；手势那条唯一的私有结构访问包在 `@try/@catch` 里。
+
+## v10 的 3 项修复（2026-12-09，用户试 v9 后反馈，带截图）
+
+### 1. 滚动收缩模式还有异常：插件自己的胶囊/按钮没拆干净，和原生 tab 栏叠在一起
+
+**原因**：切到滚动收缩档时，`restoreStockBar` 会拆掉插件的三个胶囊，但之后没有任何地方再检查——一个因样式切换或旋转残留下来的胶囊行会一直留在屏幕上，和原生 tab 栏叠在一起（截图 1 左边那个房子圆按钮压在 mini player 上、截图 2 胶囊和 tab 栏上下重叠，都是这个）。另一半原因：App 自己的 SwiftUI 重新渲染会把 tab 栏重新显示出来，Safari 档下胶囊和原生 tab 栏就同时出现了。
+
+**v10 修法**：
+
+- **拆干净 + 心跳守卫**：`restoreStockBar` 改成调统一的 `removePluginBar`（拆掉整个 host、清掉引用、停掉 Now Playing 定时器）。1 秒心跳和每次页面出现时都跑 `removeLeakedPluginBarIfNeeded`——只要当前档不是 Safari（或在横屏），屏幕上有插件胶囊行就立刻拆掉；残留的胶囊最多活 1 秒。
+- **Safari 守卫**：心跳和每次页面出现时还跑 `maintainSafariBar`——Safari 档竖屏时，tab 栏必须一直藏着、accessory 必须一直 alpha 0，App 在背后把它改回来了就重新藏回去；胶囊行本身丢了就重建；最后调 `refreshBarVisibility`，让“有遮罩时藏胶囊”的判断说了算（播放页打开时胶囊照样藏着）。
+- **小字取消**：v8 叠的“歌手 · 专辑”小字老是错位，用户说“小字不要了”，v10 把小字叠加逻辑整个删掉（`refreshScrollCollapseSubtitle` / `removeScrollCollapseSubtitle` / `titleLabelInView` / `coverRightEdgeInView` 全部删除，创建、刷新、拆掉都没有了）。滚动收缩档下屏幕上就是 100% 的原生 App，插件不往 accessory 上叠任何东西。
+
+### 2. 插件只改竖屏的底栏，横屏不动；横屏后底栏重叠，切回竖屏也重叠
+
+**原因**：这是分叉版一开始就有的要求（“竖屏时这样改，横屏不变”），但插件一直没做横竖屏区分。横屏时插件的胶囊还按竖屏的布局钉在窗口上，原生 tab 栏也在，两个就叠在一起；切回竖屏后残留状态没清干净，继续叠。
+
+**v10 修法——只改竖屏**：
+
+- **方向判断**：`isPortraitInterface`，以 host 窗口的宽高比为准（竖屏高 > 宽），`statusBarOrientation` 作交叉检查。
+- **`applyCurrentStyle` 里分流**：横屏时直接走恢复分支——`restoreStockBar`（tab 栏显示、accessory alpha 回 1、胶囊行拆掉、定时器停掉）+ minimize 行为设回 `.never`（原始档的值，这样竖屏滚动收缩的 `.onScrollDown` 不会漏进横屏），然后返回，插件在横屏什么都不做。
+- **旋转时先复位再应用**：方向变化通知（`UIApplicationDidChangeStatusBarOrientationNotification` + `UIDeviceOrientationDidChangeNotification`）和 1 秒心跳都调 `handleOrientationIfChanged`——方向真的变了才调 `applyCurrentStyle`（先拆干净、恢复原生，再按新方向应用；横屏→竖屏时按当前档位重新建胶囊行，不留横屏的残留）。`maintainScrollCollapse` 和 `maintainSafariBar` 也都只在竖屏跑。
+
+**自检——“竖屏 Safari → 转横屏 → 转回竖屏”全过程**：
+
+1. 竖屏 Safari：tab 栏藏着、accessory alpha 0、三个胶囊可见。
+2. 转横屏：通知触发 `handleOrientationIfChanged` → 方向变了 → `applyCurrentStyle` 走横屏分支 → `restoreStockBar`（tab 栏显示、accessory alpha 1、胶囊行拆掉、定时器停掉）+ minimize `.never`。屏幕上只剩原生 App，没有任何插件 UI 能叠。
+3. 转回竖屏：通知触发 → `applyCurrentStyle` 走竖屏 Safari 分支 → `applySafariStyle`（藏 tab 栏、accessory alpha 0、`showBarRow` 全新建胶囊行、启动定时器）。胶囊行是横屏时拆掉后新建的，没有旧约束残留，不会重叠。
+4. 通知万一漏了：1 秒心跳的 `handleOrientationIfChanged` 会在 1 秒内发现方向变了，做同样的事。
+
+### 3. Safari 风格关闭播放页时，底栏过很久才显示
+
+**原因**：关闭播放页后，胶囊要等 1 秒 Now Playing 定时器的下一跳（`refreshNowPlaying` → `refreshBarVisibility`）才重新显示；关闭手势期间 run loop 在 tracking 模式，定时器不跑，所以感觉“过很久”。
+
+**v10 修法——关闭时立即恢复**：`viewDidAppear` 交换里加调 `refreshBarVisibility`——播放页关掉的瞬间，底下的页面出现（`viewDidAppear`），胶囊立刻重新显示，不等 1 秒定时器。1 秒心跳里的 `maintainSafariBar`（最后也调 `refreshBarVisibility`）只作兜底。
 
 ## 旧版 v1 为什么没效果（已确认，2026-12-09）
 

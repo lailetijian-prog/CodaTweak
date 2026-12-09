@@ -306,6 +306,49 @@
 //      long-press also shared the capsule's touch stream with
 //      the pan, so removing it leaves the tap/pan pair clean.
 //
+//  v10 fixes (2026-12-09, user report on v9 — three issues, screenshots):
+//   1. scrollCollapse still abnormal: the plugin's own Safari row
+//      (round 推荐 button, middle capsule) was still on screen
+//      overlapping the native tab bar, and the subtitle text was
+//      wrong. Two causes, both fixed: (a) a bar row that survived
+//      a style switch or a rotation was never torn down —
+//      restoreStockBar removed it on the switch, but nothing
+//      re-checked afterwards, so a leaked row stayed on screen
+//      forever. v10 adds a heartbeat/viewDidAppear guard
+//      (removeLeakedPluginBarIfNeeded) that tears down ANY bar
+//      row whenever the style is not Safari, plus a Safari guard
+//      (maintainSafariBar) that re-hides a tab bar the app's own
+//      SwiftUI re-render un-hid behind the plugin's back (the
+//      other half of the same overlap). (b) the v8 subtitle
+//      overlay is DELETED ENTIRELY at the user's request
+//      (2026-12-09 17:23: "小字不要了，老是错位") —
+//      refreshScrollCollapseSubtitle, removeScrollCollapseSubtitle,
+//      titleLabelInView and coverRightEdgeInView are all gone.
+//      In scrollCollapse the screen is now 100% the native app:
+//      the plugin overlays NOTHING on the accessory.
+//   2. PORTRAIT ONLY (v10 — the fork's rule from day one:
+//      "竖屏时这样改，横屏不变", which the plugin never enforced).
+//      applyCurrentStyle now gates on interface orientation
+//      (isPortraitInterface, host window aspect ratio):
+//      landscape restores the native bar completely (tab bar
+//      shown, accessory alpha 1, bar row removed, minimize
+//      Never) and the plugin does nothing else there.
+//      Rotation is handled by an orientation notification plus
+//      a 1s heartbeat check (handleOrientationIfChanged): the
+//      direction change resets first, then re-applies for the
+//      new orientation — landscape leaves nothing behind to
+//      overlap when the phone comes back to portrait, and
+//      portrait re-builds the row fresh. maintainScrollCollapse
+//      and maintainSafariBar are also portrait-gated.
+//   3. Safari bar slow to come back after closing Now Playing.
+//      It only came back on the 1s Now Playing timer tick
+//      (refreshNowPlaying -> refreshBarVisibility), and a
+//      dismissal gesture holds the run loop in tracking mode,
+//      so the tick could be late. v10 calls refreshBarVisibility
+//      from the viewDidAppear swizzle as well: the moment the
+//      page under the dismissed sheet appears, the bar is back
+//      immediately — no waiting for the timer.
+//
 //  STYLE SWITCHING (v9) — two ways:
 //   - "x插件" entry on the Settings page nav bar (left) → second-level
 //     settings page (pushed). This is the main entry.
@@ -1020,8 +1063,10 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 @property (nonatomic, weak) CodaMarqueeLabel *titleMarquee;
 @property (nonatomic, weak) CodaMarqueeLabel *subtitleMarquee;
 @property (nonatomic, weak) UIButton *playPauseButton;
-@property (nonatomic, weak) CodaMarqueeLabel *scrollSubtitleLabel; // v8: "歌手 · 专辑" overlay in scrollCollapse
 @property (nonatomic, copy) NSString *lastTrackTitle;
+// v10: last known interface orientation (portrait-only rule).
+@property (nonatomic, assign) BOOL lastKnownPortrait;
+@property (nonatomic, assign) BOOL orientationKnown;
 @property (nonatomic, assign) BOOL swipeUpHapticFired;
 @property (nonatomic, assign) BOOL slideNext; // pending slide direction: YES = next
 @property (nonatomic, assign) BOOL slidePending;
@@ -1301,12 +1346,28 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     NSString *style = [self readStyle];
     self.currentStyle = style;
 
+    // v10: PORTRAIT ONLY (the fork's "竖屏时这样改，横屏不变").
+    // In landscape the plugin must not touch anything: no capsules,
+    // no hidden tab bar, no minimize behaviour, no overlays — the
+    // native tab bar and accessory are restored completely, exactly
+    // as if the plugin were not installed. Minimize is set to Never
+    // here (the original style's value) so a portrait scrollCollapse
+    // .onScrollDown cannot leak into landscape; rotating back to
+    // portrait re-applies the current style.
+    BOOL portrait = [self isPortraitInterface];
+    self.lastKnownPortrait = portrait;
+    self.orientationKnown = YES;
+    if (!portrait) {
+        [self restoreStockBar];
+        CodaSetTabBarMinimizeBehavior(self.tabBarController, 1); // Never
+        return;
+    }
+
     if ([style isEqualToString:kStyleSafari]) {
         // Safari: the fork sets .never for every non-scrollCollapse
         // style; the tab bar is hidden here anyway, so minimizing
         // must be off.
         CodaSetTabBarMinimizeBehavior(self.tabBarController, 1); // Never
-        [self removeScrollCollapseSubtitle];
         [self applySafariStyle];
     } else if ([style isEqualToString:kStyleScrollCollapse]) {
         // Stock bar (tab bar + accessory visible), then the SYSTEM
@@ -1315,17 +1376,15 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         // No polling, no manual hiding: the plugin's own overlays
         // are gone, so what the user sees is 100% the native app,
         // with the system's own minimize animation.
+        // v10: the v8 "歌手 · 专辑" subtitle overlay is DELETED at
+        // the user's request — nothing is overlaid on the accessory
+        // any more in this style.
         [self restoreStockBar];
         CodaSetTabBarMinimizeBehavior(self.tabBarController, 2); // OnScrollDown
-        // v8: the official accessory has no artist/album line, so
-        // the plugin overlays its own subtitle (and the 1s
-        // heartbeat keeps it alive afterwards).
-        [self refreshScrollCollapseSubtitle];
     } else {
         // original: stock bar, tab bar always visible.
         [self restoreStockBar];
         CodaSetTabBarMinimizeBehavior(self.tabBarController, 1); // Never
-        [self removeScrollCollapseSubtitle];
     }
 }
 
@@ -1347,162 +1406,118 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     }
     if (!self.enabled || !self.tabBarController) return;
     if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
+    // v10: portrait only — never re-assert .onScrollDown in landscape.
+    if (![self isPortraitInterface]) return;
     NSInteger current = CodaGetTabBarMinimizeBehavior(self.tabBarController);
     if (current != 2) {
         CodaSetTabBarMinimizeBehavior(self.tabBarController, 2); // OnScrollDown
     }
 }
 
-/// Remove the scrollCollapse subtitle overlay (leaving the style,
-/// or tearing the bar down). Safe to call when there is none.
-- (void)removeScrollCollapseSubtitle {
-    [self.scrollSubtitleLabel removeFromSuperview];
-    self.scrollSubtitleLabel = nil;
+#pragma mark - Orientation (v10: portrait only)
+
+/// YES when the app's interface is portrait. The plugin only
+/// modifies the bottom bar in portrait (the fork's "竖屏时这样改，
+/// 横屏不变"). The host window's aspect ratio is the primary
+/// signal — it tracks the interface orientation on iPhone
+/// reliably, including during rotation — with statusBarOrientation
+/// as a cross-check.
+- (BOOL)isPortraitInterface {
+    UIWindow *window = [self hostWindow] ?: [self keyWindow];
+    if (window) {
+        CGSize size = window.bounds.size;
+        if (size.width > 0 && size.height > 0) {
+            return size.height >= size.width;
+        }
+    }
+    UIInterfaceOrientation o = [UIApplication sharedApplication].statusBarOrientation;
+    if (o == UIInterfaceOrientationLandscapeLeft ||
+        o == UIInterfaceOrientationLandscapeRight) return NO;
+    return YES;
 }
 
-/// The "歌手 · 专辑" line for scrollCollapse (v8 — the fork's
-/// build 24 subtitle, which the official app's own accessory does
-/// not render). The plugin cannot change what the SwiftUI
-/// accessory shows, so it overlays its own small marquee label
-/// (11pt, secondary colour — the same as the fork's .caption /
-/// .secondary subtitle and the plugin's own Safari subtitle).
-/// The label is a subview of the accessory itself, so it moves
-/// with it when the tab bar minimizes; userInteractionEnabled =
-/// NO, so it never blocks a tap on the accessory. Anchored
-/// directly under the accessory's real title label when one can
-/// be found (same x and width, 1pt below it); otherwise a
-/// geometric fallback (after the cover, clear of the play/pause
-/// button). Refreshed by the 1s heartbeat, so a SwiftUI re-render
-/// that drops the label gets it back within a second, and a
-/// track change updates the text. Does nothing (and removes the
-/// label) when the style is not scrollCollapse.
-- (void)refreshScrollCollapseSubtitle {
+/// Called on every orientation notification and every 1s heartbeat:
+/// if the portrait/landscape state actually changed, reset first
+/// (applyCurrentStyle tears the plugin UI down and restores the
+/// native bar) and then re-apply for the new orientation. This is
+/// what makes a rotation clean in both directions — landscape
+/// leaves nothing behind to overlap when the phone comes back to
+/// portrait, and portrait re-builds the row fresh.
+- (void)handleOrientationIfChanged {
     if (![NSThread isMainThread]) {
-        dispatch_async(dispatch_get_main_queue(), ^{ [self refreshScrollCollapseSubtitle]; });
+        dispatch_async(dispatch_get_main_queue(), ^{ [self handleOrientationIfChanged]; });
         return;
     }
     if (!self.enabled || !self.tabBarController) return;
-    if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) {
-        [self removeScrollCollapseSubtitle];
-        return;
-    }
-    UIView *accessory = [self ensureAccessoryView];
-    if (!accessory || !accessory.window) {
-        [self removeScrollCollapseSubtitle];
-        return;
-    }
-    NSDictionary *info = [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
-    NSString *artist = info[MPMediaItemPropertyArtist];
-    NSString *album = info[MPMediaItemPropertyAlbumTitle];
-    NSString *subtitle = [self subtitleForArtist:artist album:album];
-
-    CodaMarqueeLabel *label = self.scrollSubtitleLabel;
-    if (!label || label.superview != accessory) {
-        [label removeFromSuperview];
-        label = [[CodaMarqueeLabel alloc]
-            initWithFont:[UIFont systemFontOfSize:11 weight:UIFontWeightRegular]
-               textColor:[UIColor secondaryLabelColor]];
-        label.userInteractionEnabled = NO;
-        label.translatesAutoresizingMaskIntoConstraints = NO;
-        [accessory addSubview:label];
-        self.scrollSubtitleLabel = label;
-    }
-    label.text = subtitle;
-
-    // Anchor: the accessory's title label, when identifiable.
-    NSString *title = info[MPMediaItemPropertyTitle];
-    UILabel *titleLabel = [self titleLabelInView:accessory matchingTitle:title];
-    CGFloat accW = accessory.bounds.size.width;
-    CGFloat accH = accessory.bounds.size.height;
-    CGRect frame = CGRectZero;
-    if (titleLabel) {
-        CGRect tf = titleLabel.frame;
-        // titleLabel.frame is in its own superview's coordinates;
-        // convert it into the accessory's coordinate space.
-        tf = [titleLabel.superview convertRect:tf toView:accessory];
-        // v9: the anchor must actually live INSIDE the accessory.
-        // A label from elsewhere in the hierarchy (e.g. a tab-bar
-        // item) converts to a frame outside the accessory's bounds
-        // and must not be used — that is how the v8 subtitle ended
-        // up over the tab bar's 探索 item.
-        if (!CGRectContainsRect(CGRectInset(accessory.bounds, -1, -1), tf)) {
-            titleLabel = nil;
-        } else {
-            CGFloat y = CGRectGetMaxY(tf) + 1.0;
-            // Keep the subtitle inside the accessory (the inline
-            // accessory is short; never let the label hang off the
-            // bottom edge where it would be clipped).
-            if (y + 13.0 > accH - 2.0) y = MAX(0, accH - 15.0);
-            frame = CGRectMake(CGRectGetMinX(tf), y, CGRectGetWidth(tf), 13.0);
-        }
-    }
-    if (!titleLabel) {
-        // Geometric fallback: cover on the left, play/pause on the
-        // right — the title column sits between them.
-        CGFloat coverRight = [self coverRightEdgeInView:accessory accessory:accessory];
-        CGFloat x = coverRight + 8.0;
-        CGFloat rightReserve = 48.0; // play/pause + padding
-        CGFloat w = accW - x - rightReserve;
-        if (w < 40.0) w = MAX(0, accW - x - 8.0);
-        CGFloat y = accH / 2.0 + 2.0;
-        if (y + 13.0 > accH - 2.0) y = MAX(0, accH - 15.0);
-        frame = CGRectMake(x, y, w, 13.0);
-    }
-    // v9 HARD GUARD: the subtitle frame must lie FULLY inside the
-    // accessory's bounds. If it does not (wrong parent, wrong
-    // coordinate space, mis-identified title label), show NOTHING
-    // rather than a label in the wrong place.
-    if (!CGRectContainsRect(CGRectInset(accessory.bounds, -1, -1), frame) ||
-        CGRectGetWidth(frame) < 20.0) {
-        [self removeScrollCollapseSubtitle];
-        return;
-    }
-    label.frame = frame;
-    label.availableWidth = CGRectGetWidth(frame);
+    BOOL portrait = [self isPortraitInterface];
+    if (self.orientationKnown && portrait == self.lastKnownPortrait) return;
+    self.lastKnownPortrait = portrait;
+    self.orientationKnown = YES;
+    [self applyCurrentStyle];
 }
 
-/// The accessory's title label: a UILabel whose text is the
-/// current track title (preferred), else the leftmost multi-char
-/// label in the accessory's text column. Returns nil when nothing
-/// looks like a title.
-- (UILabel *)titleLabelInView:(UIView *)view matchingTitle:(NSString *)title {
-    UILabel *fallback = nil;
-    for (UIView *sub in view.subviews) {
-        if ([sub isKindOfClass:[UILabel class]]) {
-            UILabel *label = (UILabel *)sub;
-            if (title.length > 0 && [label.text isEqualToString:title]) return label;
-            // v9: the fallback only accepts a TITLE-sized label
-            // (>= 13pt — the accessory title is ~15pt). A ~10pt
-            // tab-bar item label ("推荐" / "探索" / "音乐库") can
-            // never be the anchor, even if one is found by mistake.
-            if (!fallback && label.text.length > 1 && label.frame.size.width > 40.0
-                && label.font.pointSize >= 13.0) {
-                fallback = label;
-            }
-        }
-        UILabel *deeper = [self titleLabelInView:sub matchingTitle:title];
-        if (deeper) return deeper;
-    }
-    return fallback;
+/// Orientation notifications land here; the actual work is in
+/// handleOrientationIfChanged (which no-ops when nothing changed,
+/// so face-up / face-down device rotations are free).
+- (void)orientationDidChange:(NSNotification *)note {
+    (void)note;
+    [self handleOrientationIfChanged];
 }
 
-/// Right edge of the accessory's cover artwork (leftmost image
-/// view), in the accessory's own coordinate space, or a default
-/// cover inset when no image view is found.
-- (CGFloat)coverRightEdgeInView:(UIView *)view accessory:(UIView *)accessory {
-    CGFloat best = 44.0; // default: 8pt padding + 36pt cover
-    for (UIView *sub in view.subviews) {
-        if ([sub isKindOfClass:[UIImageView class]] && sub.frame.size.width >= 20.0) {
-            CGRect inAccessory = [sub.superview convertRect:sub.frame toView:accessory];
-            CGFloat right = CGRectGetMaxX(inAccessory);
-            if (right > 0 && right < accessory.bounds.size.width * 0.5) {
-                best = MAX(best, right);
-            }
-        }
-        CGFloat deeper = [self coverRightEdgeInView:sub accessory:accessory];
-        if (deeper > best) best = deeper;
+#pragma mark - Bar maintenance guards (v10)
+
+/// Tear down the plugin's own bar row completely: remove the
+/// full-screen host (and with it the three capsules), clear the
+/// references and stop the Now Playing timer. Used by
+/// restoreStockBar and by the heartbeat guard below.
+- (void)removePluginBar {
+    [self.barHost removeFromSuperview];
+    self.barHost = nil;
+    self.barRow = nil;
+    [self stopNowPlayingTimer];
+}
+
+/// Safari guard (1s heartbeat + every page appearance): while the
+/// style is Safari in portrait, the native tab bar must stay hidden
+/// and the accessory must stay alpha 0 — the app's own SwiftUI
+/// re-render can un-hide the tab bar behind the plugin's back,
+/// which is how the capsule and the native tab bar ended up
+/// on screen together (v9 screenshots). If the row itself went
+/// missing, rebuild it. refreshBarVisibility at the end lets the
+/// modal check decide: while Now Playing is up the bar stays
+/// hidden, the moment it dismisses the bar is back.
+- (void)maintainSafariBar {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self maintainSafariBar]; });
+        return;
     }
-    return best;
+    if (!self.enabled || !self.tabBarController) return;
+    if (![[self readStyle] isEqualToString:kStyleSafari]) return;
+    if (![self isPortraitInterface]) return;
+    UITabBarController *tabs = self.tabBarController;
+    if (!CodaIsTabBarHidden(tabs)) CodaSetTabBarHidden(tabs, YES);
+    if (self.accessoryView && self.accessoryView.alpha != 0) {
+        self.accessoryView.alpha = 0;
+    }
+    if (!self.barHost) [self showBarRow];
+    [self refreshBarVisibility];
+}
+
+/// Leak guard (1s heartbeat + every page appearance): in any style
+/// other than Safari — or in landscape — no plugin bar row may
+/// exist. If one is on screen anyway (a row that survived a style
+/// switch or a rotation), tear it down now instead of leaving it
+/// overlapping the native tab bar.
+- (void)removeLeakedPluginBarIfNeeded {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self removeLeakedPluginBarIfNeeded]; });
+        return;
+    }
+    if (!self.enabled || !self.tabBarController) return;
+    if (!self.barHost) return;
+    if (![[self readStyle] isEqualToString:kStyleSafari] || ![self isPortraitInterface]) {
+        [self removePluginBar];
+    }
 }
 
 #pragma mark - Stock bar restore (original / scrollCollapse)
@@ -1520,14 +1535,10 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         self.accessoryView.alpha = 1.0;
         self.accessoryView = nil;
     }
-    // Remove our overlays.
-    [self.barHost removeFromSuperview];
-    self.barHost = nil;
-    self.barRow = nil;
-    [self stopNowPlayingTimer];
-    // v8: the scrollCollapse subtitle overlay is torn down here;
-    // applyCurrentStyle re-creates it right after for scrollCollapse.
-    [self removeScrollCollapseSubtitle];
+    // Remove our overlays (v10: the whole bar row, nothing left).
+    // (The v8 scrollCollapse subtitle overlay is deleted entirely,
+    // so there is no subtitle label to tear down here any more.)
+    [self removePluginBar];
 }
 
 #pragma mark - Safari style
@@ -2143,10 +2154,14 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         if (!strongSelf) { [timer invalidate]; return; }
         [strongSelf refreshSettingsEntryButton];
         // v8 heartbeat: keep .onScrollDown in force while the style
-        // is scrollCollapse (the app's re-render can reset it), and
-        // keep the scrollCollapse subtitle alive and up to date.
+        // is scrollCollapse (the app's re-render can reset it).
         [strongSelf maintainScrollCollapse];
-        [strongSelf refreshScrollCollapseSubtitle];
+        // v10 heartbeat guards: orientation change (rotation),
+        // the Safari bar staying in force, and a leaked bar row
+        // in a non-Safari style being torn down.
+        [strongSelf handleOrientationIfChanged];
+        [strongSelf maintainSafariBar];
+        [strongSelf removeLeakedPluginBarIfNeeded];
     }];
 }
 
@@ -3014,10 +3029,17 @@ static void collectAccessibleElementsInView(UIView *view,
     [self codaTweak_viewDidAppear:animated];
     [[CodaTweakManager sharedManager] refreshSettingsEntryButton];
     // v8: every page appearance also re-asserts scrollCollapse
-    // (the new page's render can reset the minimize behaviour)
-    // and refreshes the scrollCollapse subtitle.
+    // (the new page's render can reset the minimize behaviour).
     [[CodaTweakManager sharedManager] maintainScrollCollapse];
-    [[CodaTweakManager sharedManager] refreshScrollCollapseSubtitle];
+    // v10: the moment a page appears — including the page under a
+    // just-dismissed Now Playing sheet — the Safari bar must be
+    // back immediately, not on the next 1s timer tick
+    // (refreshBarVisibility un-hides it now that no modal is up).
+    // Also re-assert orientation / Safari state / leaked-row cleanup.
+    [[CodaTweakManager sharedManager] refreshBarVisibility];
+    [[CodaTweakManager sharedManager] handleOrientationIfChanged];
+    [[CodaTweakManager sharedManager] maintainSafariBar];
+    [[CodaTweakManager sharedManager] removeLeakedPluginBarIfNeeded];
 }
 
 @end
@@ -3068,6 +3090,22 @@ __attribute__((constructor)) static void CodaTweakInit(void) {
                    selector:@selector(defaultsDidChange:)
                        name:NSUserDefaultsDidChangeNotification
                      object:nil];
+
+        // v10: rotation — reset first, then re-apply for the new
+        // orientation (portrait: current style; landscape: native
+        // bar only). The handler no-ops when the portrait state
+        // did not actually change, so face-up / face-down device
+        // rotations are free. The 1s heartbeat is the backup if a
+        // notification is missed.
+        [center addObserver:manager
+                   selector:@selector(orientationDidChange:)
+                       name:UIApplicationDidChangeStatusBarOrientationNotification
+                     object:nil];
+        [center addObserver:manager
+                   selector:@selector(orientationDidChange:)
+                       name:UIDeviceOrientationDidChangeNotification
+                     object:nil];
+        [[UIDevice currentDevice] beginGeneratingDeviceOrientationNotifications];
 
         // Install on the main queue, and keep retrying briefly in case
         // the app sets up its root view controller late (v1 fix).
