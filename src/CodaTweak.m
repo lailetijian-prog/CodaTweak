@@ -703,12 +703,26 @@
 //  wrong for 0.1.5 anyway.
 //
 //  RUNTIME ADAPTATION (v2) — NO VERSION GATE:
-//  There is no CFBundleVersion gate any more. The UI is gated ONLY on
-//  the bundle ID (wow.caicai.coda) and uses public APIs only, so it
-//  works in any Coda build. Injecting into a build that already has
-//  the Safari bar (e.g. the yinfu fork) will show TWO sets of bars on
-//  top of each other — the plugin is meant for official Coda, which
-//  has no Safari bar of its own.
+//  There is no CFBundleVersion gate any more.
+//
+//  BUNDLE-ID GATE REMOVED (v25) — WHY:
+//  v2–v24 gated the UI on the bundle ID (wow.caicai.coda). That broke
+//  on 2026-12-09: the user re-signed official 0.1.6-beta3 with her own
+//  provisioning profile, which changed the bundle ID to
+//  app.jasper5922.grapefruit6605, so the constructor returned before
+//  registering anything — no Settings entry, no two-finger long press,
+//  nothing. (v24's "key window + simultaneous recognition" diagnosis
+//  of the same symptom was wrong; the real cause was this gate.)
+//  The UI is now gated ONLY on the main executable name (CodaIOS):
+//  re-signing changes the bundle ID but never renames the executable,
+//  so a changed bundle ID no longer disables the plugin. The gate is
+//  kept (rather than dropped entirely) so the dylib stays inert if it
+//  is ever injected into a different app by mistake. It does not
+//  distinguish official Coda from the yinfu fork (both executables
+//  are CodaIOS) — injecting into a build that already has the Safari
+//  bar (e.g. the yinfu fork) will show TWO sets of bars on top of
+//  each other; the plugin is meant for official Coda, which has no
+//  Safari bar of its own.
 //  Playback addresses are resolved at runtime, in this order:
 //   1. Look up the four PlayerService symbols in the running binary's
 //      own Mach-O symbol table (LC_SYMTAB; the binary is not stripped,
@@ -750,7 +764,10 @@
 
 #pragma mark - Constants
 
-static NSString * const kCodaBundleID = @"wow.caicai.coda";
+// v25: gate on the main executable name, not the bundle ID —
+// re-signing changes the bundle ID (e.g. to app.jasper5922.grapefruit6605)
+// but never renames the executable, which stays CodaIOS.
+static NSString * const kCodaExecutableName = @"CodaIOS";
 
 // TARGET BUILD: official Coda 0.1.6-beta1, CFBundleVersion 15.
 // kCodaBundleVersion is NOT a gate any more — it is only the condition
@@ -1574,12 +1591,19 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 
 #pragma mark - Gates
 
-/// UI gate: only the bundle ID. The UI uses public APIs only, so it is
-/// safe in any Coda build — this is the v1 fix: v1 also required the
-/// build version here, which made it completely inert in 0.1.5.
+/// UI gate: only the main executable name (v25). The UI uses public
+/// APIs only, so it is safe in any Coda build — this is the v1 fix:
+/// v1 also required the build version here, which made it completely
+/// inert in 0.1.5. v25 changed the gate itself: v2–v24 gated on the
+/// bundle ID, which broke when the user re-signed beta3 with a
+/// different bundle ID (app.jasper5922.grapefruit6605). CFBundleExecutable
+/// is read from Info.plist (fallback: the executable path's last
+/// component) and is untouched by re-signing.
 - (BOOL)checkTargetApp {
     NSBundle *main = [NSBundle mainBundle];
-    return [[main bundleIdentifier] isEqualToString:kCodaBundleID];
+    NSString *execName = [main objectForInfoDictionaryKey:@"CFBundleExecutable"];
+    if (!execName) execName = [[main executablePath] lastPathComponent];
+    return [execName isEqualToString:kCodaExecutableName];
 }
 
 /// Direct-address playback: resolved at runtime from the running
@@ -4305,7 +4329,7 @@ static void CodaInstallViewWillAppearSwizzle(void) {
 __attribute__((constructor)) static void CodaTweakInit(void) {
     @autoreleasepool {
         CodaTweakManager *manager = [CodaTweakManager sharedManager];
-        // UI gate: bundle ID only (v1 fix — the version gate is gone).
+        // UI gate: executable name only (v25 — the bundle-ID gate is gone).
         // Playback addresses are resolved at runtime from the running
         // binary's own symbol table, so the bar still appears (and
         // playback still works) in builds other than build 15.

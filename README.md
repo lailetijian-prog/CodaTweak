@@ -678,6 +678,31 @@ v23 的手势参数（双指、0.6 秒、`cancelsTouchesInView = NO`、只在 `B
 
 **自检**：括号平衡（`{`/`}` 417/417、`(`/`)` 1659/1659、`[`/`]` 727/727）；v23→v24 的 diff 只有文件头 v24 说明、双指手势属性改成每窗口实例集合 + 在途标志、`ensureTwoFingerLongPress` 重写、`handleTwoFingerLongPress:` 加在途标志和模态已打开判断、`shouldReceiveTouch:` 加双指守卫、新增 `shouldRecognizeSimultaneouslyWithGestureRecognizer:`、`topViewController` 改搜所有窗口这几处；新代码里没有 `removeFromSuperview` / `collectAccessories` / `removeAccessory` / `isPlaying`。
 
+## v25 的 bundle ID 门槛去掉（2026-12-09，用户自己找到了真正的原因）
+
+### 用户反馈
+
+用户说：她给 0.1.6-beta3 签名时改了 bundle ID（改成 `app.jasper5922.grapefruit6605`，是她那个 provisioning profile 里的 bundle ID），还原成 `wow.caicai.coda` 再注入，beta3 上设置左上角“x插件”入口和双指长按**都能用了**。但她需要改 bundle ID 也能用。
+
+### 根因：v24 的诊断是错的
+
+v24 诊断说 beta3 上双指长按没反应是因为“只挂 key window + 没设同时识别”，那个诊断是**错的**。真正的原因是插件 constructor 里的一道 bundle ID 门槛：`checkTargetApp` 要求 `[NSBundle mainBundle].bundleIdentifier == wow.caicai.coda`，不对就直接 return，什么都不注册——没有 observer、没有定时器、没有手势、没有底栏。所以 beta3 上既没有设置入口、双指长按也没反应；beta1 没改 bundle ID，所以一切正常。v20–v24 在 beta3 入口上折腾的那些修法，根因都不对。
+
+v24 的改动（手势挂所有窗口、允许同时识别）留着无害，不用删，但不要再按 v24 的诊断思路去改了。
+
+### 修法：门槛改成主程序可执行文件名
+
+- **选了“认可执行文件名 `CodaIOS`”，不是“干脆去掉门槛”**：重签名改 bundle ID，但永远不会改可执行文件名（`Payload/CodaIOS.app/CodaIOS`），所以改 bundle ID 再也不会让插件失效；同时保留门槛，万一 dylib 被误注进别的 App，它还是 inert，不会乱改人家的底栏。
+- **没有写死两个 bundle ID 的白名单**：以后再改包名也不会再失效。
+- `checkTargetApp` 现在读 `CFBundleExecutable`（Info.plist 里的值，兜底读 `executablePath` 的最后一节），等于 `CodaIOS` 才激活。
+- 这道门分不清官方 Coda 和分叉版 yinfu（两边可执行文件都叫 `CodaIOS`），和以前的 bundle ID 门一样（yinfu 的 bundle ID 也是 `wow.caicai.coda`）。不要把 dylib 注入 yinfu，会出现两套重叠的底栏。
+
+### 没动的东西
+
+v24 的全窗口双指手势、同时识别、v19 的底部区域扫法、冷启动播放状态安全守卫、几何兜底定位、滚动收缩、播放控制、横竖屏分流、退出播放页过渡、beta1 入口，一行没动。
+
+**自检**：括号平衡（`{`/`}` 417/417、`(`/`)` 1671/1671、`[`/`]` 731/731）；v24→v25 的 diff 只有文件头 v25 说明、常量 `kCodaBundleID` 改成 `kCodaExecutableName = @"CodaIOS"`、`checkTargetApp` 改读 `CFBundleExecutable`、constructor 注释改成“executable name only”这几处；源码里没有 `bundleIdentifier` 残留（只剩注释里一句说明性的 `wow.caicai.coda`）。
+
 ## v2 的底部灰带问题（已确认，v3 已修掉）
 
 v2 注入官方 0.1.6-beta1 后，三个胶囊确实出来了，但底部多了一条**整宽的浅灰带**（约 120pt 高），胶囊压在它上面。分叉版 yinfu beta2 里没有这条灰带——胶囊是直接浮在内容上的。
@@ -731,7 +756,7 @@ v2 注入官方 0.1.6-beta1 后，三个胶囊确实出来了，但底部多了�
 
 ## 运行时自适应：版本门已去掉（v5：播放顺序反过来 + 地址验证）
 
-**v2 没有 `CFBundleVersion` 版本门。** UI 部分只认 bundle ID（`wow.caicai.coda`），用公开 API 实现，注到任何一个 Coda 构建上都应正常工作。
+**v2 没有 `CFBundleVersion` 版本门。v25 也没有 bundle ID 门。** UI 部分只认主程序可执行文件名（`CodaIOS`），用公开 API 实现，注到任何一个 Coda 构建上都应正常工作——重签名改了 bundle ID 也不影响。
 
 播放控制的地址按这个顺序解析（`CodaResolvePlayerAddresses`，只解析一次并缓存）：
 
@@ -772,7 +797,7 @@ v4 是“先直接调地址、失败再走无障碍”，地址一错就直接�
 
 ## 工作原理
 
-- constructor 只做轻量注册（加载时不做 UI 操作），只认 bundle ID，不认版本号。
+- constructor 只做轻量注册（加载时不做 UI 操作），只认主程序可执行文件名 `CodaIOS`，不认 bundle ID 和版本号（v25：以前只认 bundle ID，改了包名就整个不激活）。
 - App 活跃、key window 出现后，dylib 找到 `UITabBarController`（递归遍历 `children`，和分叉版的 `NativeTabBarVisibility.tabBarController(in:)` 同一个写法）。v2 加了重试定时器（1 秒一次、最多 15 次），v1 只有通知 + 一次延迟调用，App 晚设 root view controller 时可能完全错过。
 - 样式来自 UserDefaults 的键 `settings.bottomBarStyle`（`original` / `scrollCollapse` / `safari`，默认 `safari`），通过 `NSUserDefaultsDidChangeNotification` 实时切换。
 - **safari**：隐藏原生 tab bar（`setTabBarHidden:animated:`，iOS 26 的 API，运行时通过 `objc_msgSend` 调用，这样 dylib 用旧版 SDK 也能编译），把 mini-player accessory **留在原位、用 alpha 0 藏起来**（**v7**——以前是 translate 移出屏幕，点胶囊的 hit-test 命中不了；alpha 0 让它看不见但 frame 和子视图原封不动，曲名按钮一直可以被点到；切出 Safari 档时 alpha 还原成 1。**v3 已删除毛玻璃遮罩兜底**——找不到 accessory 时什么都不盖，三个胶囊直接浮在内容上，和分叉版完全一致），再叠加三个 UIKit 液态玻璃元素（左圆形推荐按钮 / 中间播放窗胶囊 / 右圆形音乐库按钮，**v4：`UIGlassEffect` 运行时创建**，iOS 26 以下回退到系统材质）。左右按钮的图标直接读 App 自身 tab 栏的原图（**v4**）。手势见“v2 设计”一节；**v9 删掉了长按出插件设置**（胶囊长按和原生 tab 栏长按都删了），入口只剩设置页左上角“x插件”按钮和系统设置。播放控制**先走无障碍点 mini player 的真实按钮，再走已验证的直接地址（主线程），两条路都不成就什么都不做**（v5 顺序，见“运行时自适应”）。曲名/封面/播放状态从 `MPNowPlayingInfoCenter` 读。
