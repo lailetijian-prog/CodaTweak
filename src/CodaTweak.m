@@ -718,6 +718,54 @@
 ///  Cleanup: no Settings bar, or a bar with a back button
 ///  (sub-page) -> remove the subview, so it never covers a back
 ///  chevron or lingers on another page.
+///
+///  v22 fix (2026-12-09, user report on v21 — still no entry on
+///  beta3, "还是一样没有"):
+///  DIAGNOSIS — v21's premise is wrong on beta3: there is no
+///  findable, stable UINavigationBar to put the button into.
+///  (1) Large-title mode (screenshot 1, top of the page): in
+///  iOS 26 SwiftUI's NavigationStack the big "设置" title is
+///  rendered by SwiftUI in the scroll content / a separate
+///  large-title view — the visible nav bar in that state has no
+///  topItem.title containing "设置" and no "设置" UILabel inside
+///  its subtree that the scan can match, so
+///  findNavigationBarWithSettingsTitleInView finds nothing.
+///  The "完成" capsule is a SwiftUI toolbar item realised as a
+///  glass capsule, not a standard UIBarButtonItem / UIButton /
+///  UILabel inside the bar, so navigationBarShowsDoneButton
+///  fails too — pass 0 (Done required) and pass 1 (title only)
+///  both fail at the top of the page, exactly where the user
+///  first looks for the entry. (2) Even in scrolled
+///  (small-title) mode a foreign UIButton subview of a
+///  UINavigationBar is fragile: the bar rebuilds / re-lays-out
+///  its internal hierarchy on SwiftUI re-renders and can drop
+///  or cover it. Three paths (nav-item, root view, nav-bar
+///  subview) all depend on SwiftUI's navigation bar cooperating,
+///  and on beta3 it does not.
+///  Fix: stop depending on the navigation bar entirely. The
+///  entry becomes a WINDOW-LEVEL button (tag 9004): it is added
+///  as a direct subview of the UIWindow that hosts the Settings
+///  page, outside SwiftUI's hierarchy altogether, so no
+///  nav-item rebuild, root-view re-render or bar re-layout can
+///  touch it. Detection is also bar-free: a visible "设置"
+///  title label whose frame is actually on screen (large title
+///  at the top, or the inline title after scrolling — the frame
+///  check makes it scroll-aware) plus generic Settings content
+///  present anywhere in the window's hierarchy (visible or
+///  not), plus a sub-page guard (a visible nav bar with a back
+///  button means a pushed sub-page). Placement: top-left,
+///  vertically centred on the "完成" button's row when it can
+///  be found, else the standard nav row (safe area top + 22).
+///  This is NOT a floating pill: the button only exists while
+///  the Settings ROOT page is open, sits exactly where the
+///  nav-bar entry would sit, and is removed the moment the
+///  Settings page closes or a sub-page is pushed. Gating: it
+///  only shows when the v21 nav-bar subview (tag 9003) is NOT
+///  visibly in place — beta1 keeps its working entry untouched
+///  and the window button never duplicates it. When the window
+///  button is shown the nav-item "x插件" is suppressed too.
+///  Still version-agnostic: no class names, no version numbers,
+///  no version-specific section names.
 //
 //  STYLE SWITCHING (v9) — two ways:
 //   - "x插件" entry on the Settings page nav bar (left) → second-level
@@ -1455,6 +1503,10 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 // out if the app removes it.
 @property (nonatomic, assign) NSInteger settingsEntryMissCount;
 @property (nonatomic, weak) UIButton *settingsRootEntryButton;
+// v22: window-level "x插件" entry (tag 9004), held strongly so
+// it survives removeFromSuperview between polls; it is only ever
+// a child of a UIWindow, never of a nav bar or a Settings view.
+@property (nonatomic, strong) UIButton *windowSettingsEntryButton;
 // v9: the long-press style switchers are DELETED (capsule + native
 // tab bar) at the user's request — entry is the Settings page
 // "x插件" button and system Settings only.
@@ -2922,6 +2974,9 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         // judged on what survived from the previous tick).
         [strongSelf v20ObserveSettingsEntry];
         [strongSelf refreshSettingsEntryButton];
+        // v22: window-level entry fallback (only shows when the
+        // v21 nav-bar subview is not visibly in place).
+        [strongSelf ensureWindowSettingsEntryButton];
         // v8 heartbeat: keep .onScrollDown in force while the style
         // is scrollCollapse (the app's re-render can reset it).
         [strongSelf maintainScrollCollapse];
@@ -3524,6 +3579,191 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         // one so the two never overlap (beta1 renders it too).
         [self removeSettingsEntryNavItemFromSettingsVC];
     }
+}
+
+/// v22: is the Settings ROOT page open in this window, judged
+/// WITHOUT any navigation bar? A visible "设置" title label
+/// whose frame is actually on screen (large title at the top,
+/// or the inline title after scrolling) plus generic Settings
+/// content present anywhere in the window's hierarchy (visible
+/// or not — scrolled-off rows still exist). A visible nav bar
+/// with a back button means a pushed sub-page -> NOT the root
+/// page. A visible nav bar whose non-empty title is not "设置"
+/// also means another page. No class names, no version numbers,
+/// no version-specific section names.
+- (BOOL)settingsRootPageIsOpenInWindow:(UIWindow *)window {
+    if (!window) return NO;
+    if (![self windowHasOnScreenSettingsTitle:window]) return NO;
+    NSUInteger remaining = 5000;
+    if (![self windowHierarchyContainsGenericSettingsKeyword:window remaining:&remaining]) return NO;
+    UINavigationBar *bar = [self frontmostVisibleNavBarInView:window];
+    if (bar && bar.backItem) return NO;
+    if (bar) {
+        NSString *t = bar.topItem.title;
+        if (t.length > 0 && ![t containsString:@"设置"]) return NO;
+    }
+    return YES;
+}
+
+/// A "设置" title label that is actually ON SCREEN in this
+/// window: in the hierarchy, not hidden, alpha > 0.01, and its
+/// frame (in window coordinates) intersects the window bounds.
+/// The frame check is what makes this scroll-aware: a large
+/// title scrolled off the top no longer counts, while the
+/// inline title in the nav bar still does.
+- (BOOL)windowHasOnScreenSettingsTitle:(UIWindow *)window {
+    NSUInteger remaining = 5000;
+    return [self windowHasOnScreenSettingsTitle:window remaining:&remaining];
+}
+
+- (BOOL)windowHasOnScreenSettingsTitle:(UIView *)view remaining:(NSUInteger *)remaining {
+    if (!view || *remaining == 0) return NO;
+    (*remaining)--;
+    if ([view isKindOfClass:[UILabel class]] &&
+        [((UILabel *)view).text containsString:@"设置"] &&
+        [self isViewActuallyVisible:view]) {
+        UIWindow *w = view.window;
+        if (w) {
+            CGRect r = [view convertRect:view.bounds toView:nil];
+            if (!CGRectIsEmpty(r) && CGRectIntersectsRect(r, w.bounds)) return YES;
+        }
+    }
+    for (UIView *sub in view.subviews) {
+        if ([self windowHasOnScreenSettingsTitle:sub remaining:remaining]) return YES;
+        if (*remaining == 0) return NO;
+    }
+    return NO;
+}
+
+/// Generic Settings content present anywhere in this subtree
+/// (visible or not — scrolled-off rows still exist in the
+/// hierarchy). Only the version-agnostic generic keywords
+/// (账号 / 登录 / 退出登录 / 检查更新 / 清除缓存 / 隐私 /
+/// 通用); deliberately none of the version-specific section
+/// names.
+- (BOOL)windowHierarchyContainsGenericSettingsKeyword:(UIView *)view remaining:(NSUInteger *)remaining {
+    if (!view || *remaining == 0) return NO;
+    (*remaining)--;
+    if ([self viewTextMatchesGenericSettingsKeyword:view]) return YES;
+    for (UIView *sub in view.subviews) {
+        if ([self windowHierarchyContainsGenericSettingsKeyword:sub remaining:remaining]) return YES;
+        if (*remaining == 0) return NO;
+    }
+    return NO;
+}
+
+/// v22: vertical centre (window coordinates) of the visible
+/// "完成" Done control in this window, or -1 if none is found.
+/// The Done capsule sits in the nav bar's standard row, so its
+/// centre is exactly the row the "x插件" button must align
+/// with. The control is looked up as a UIButton title or a
+/// UILabel text, wherever SwiftUI realised it in the hierarchy.
+- (CGFloat)settingsDoneButtonCenterYInWindow:(UIWindow *)window {
+    NSUInteger remaining = 5000;
+    return [self settingsDoneButtonCenterYInView:window remaining:&remaining];
+}
+
+- (CGFloat)settingsDoneButtonCenterYInView:(UIView *)view remaining:(NSUInteger *)remaining {
+    if (!view || *remaining == 0) return -1;
+    (*remaining)--;
+    if ([self isViewActuallyVisible:view]) {
+        BOOL isDone = NO;
+        if ([view isKindOfClass:[UIButton class]]) {
+            isDone = [[((UIButton *)view) titleForState:UIControlStateNormal] isEqualToString:@"完成"];
+        } else if ([view isKindOfClass:[UILabel class]]) {
+            isDone = [((UILabel *)view).text isEqualToString:@"完成"];
+        }
+        if (isDone) {
+            CGRect r = [view convertRect:view.bounds toView:nil];
+            if (!CGRectIsEmpty(r)) return CGRectGetMidY(r);
+        }
+    }
+    for (UIView *sub in view.subviews) {
+        CGFloat y = [self settingsDoneButtonCenterYInView:sub remaining:remaining];
+        if (y >= 0) return y;
+        if (*remaining == 0) return -1;
+    }
+    return -1;
+}
+
+/// v22: window-level "x插件" entry — the fallback of last
+/// resort. v15 (nav-item), v20 (root view) and v21 (nav-bar
+/// subview) all depend on SwiftUI's navigation bar cooperating;
+/// on beta3 it does not (large-title mode has no matchable
+/// UINavigationBar, and a foreign subview does not survive the
+/// bar's re-layout). This button lives on the UIWindow, outside
+/// SwiftUI's hierarchy entirely, so no nav-item rebuild,
+/// root-view re-render or bar re-layout can touch it. It is NOT
+/// a floating pill: it only exists while the Settings ROOT page
+/// is open, sits at the top-left aligned with the nav bar's
+/// standard row (same place the nav-bar entry would sit), and is
+/// removed the moment the Settings page closes or a sub-page is
+/// pushed. Runs every poll (1s timer + viewDidAppear), and
+/// repositions every time, so rotation is handled too.
+/// Gating: only when the v21 nav-bar subview (tag 9003) is NOT
+/// visibly in place — beta1 keeps its working entry untouched,
+/// and the window button never duplicates it. When the window
+/// button is shown the nav-item "x插件" is suppressed too.
+- (void)ensureWindowSettingsEntryButton {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self ensureWindowSettingsEntryButton]; });
+        return;
+    }
+    if (!self.enabled) { [self removeWindowSettingsEntryButton]; return; }
+    // A visible v21 nav-bar subview owns the entry — stay out.
+    for (UIWindow *window in [UIApplication sharedApplication].windows) {
+        if ([self viewSubtreeHasVisibleEntrySubview:window tag:9003]) {
+            [self removeWindowSettingsEntryButton];
+            return;
+        }
+    }
+    // Find the window whose Settings root page is open
+    // (frontmost first).
+    UIWindow *settingsWindow = nil;
+    for (UIWindow *window in [[[UIApplication sharedApplication].windows reverseObjectEnumerator] allObjects]) {
+        if (!window.rootViewController) continue;
+        if ([self settingsRootPageIsOpenInWindow:window]) { settingsWindow = window; break; }
+    }
+    if (!settingsWindow) { [self removeWindowSettingsEntryButton]; return; }
+    UIButton *entry = self.windowSettingsEntryButton;
+    if (!entry) {
+        entry = [UIButton buttonWithType:UIButtonTypeSystem];
+        entry.tag = 9004;
+        [entry setTitle:@"x插件" forState:UIControlStateNormal];
+        entry.titleLabel.font = [UIFont systemFontOfSize:17];
+        [entry addTarget:self action:@selector(settingsEntrySubviewButtonTapped:)
+            forControlEvents:UIControlEventTouchUpInside];
+        self.windowSettingsEntryButton = entry;
+    }
+    // Position: top-left, vertically centred on the Done
+    // button's row when it can be found, else the standard nav
+    // row (safe area top + 22).
+    [entry sizeToFit];
+    CGRect f = entry.frame;
+    f.size.width += 12;
+    if (f.size.height < 30) f.size.height = 30;
+    f.origin.x = 12;
+    CGFloat centerY = [self settingsDoneButtonCenterYInWindow:settingsWindow];
+    if (centerY < 0) centerY = settingsWindow.safeAreaInsets.top + 22;
+    f.origin.y = centerY - f.size.height / 2.0;
+    if (f.origin.y < 0) f.origin.y = 0;
+    entry.frame = f;
+    if (entry.superview != settingsWindow) {
+        [entry removeFromSuperview];
+        [settingsWindow addSubview:entry];
+    }
+    [settingsWindow bringSubviewToFront:entry];
+    // Suppress the nav-item entry so the two never overlap.
+    [self removeSettingsEntryNavItemFromSettingsVC];
+}
+
+/// Remove the window-level entry (tag 9004), if any. Called
+/// when the Settings page closes, a sub-page is pushed, the
+/// v21 nav-bar subview takes over, or the plugin is disabled.
+- (void)removeWindowSettingsEntryButton {
+    UIButton *entry = self.windowSettingsEntryButton;
+    if (!entry) return;
+    [entry removeFromSuperview];
 }
 
 
@@ -4502,6 +4742,8 @@ static void collectAccessibleElementsInView(UIView *view,
     // v20 observe BEFORE the normal entry paths (see timer above).
     [[CodaTweakManager sharedManager] v20ObserveSettingsEntry];
     [[CodaTweakManager sharedManager] refreshSettingsEntryButton];
+    // v22: window-level entry fallback (see timer above).
+    [[CodaTweakManager sharedManager] ensureWindowSettingsEntryButton];
     // v8: every page appearance also re-asserts scrollCollapse
     // (the new page's render can reset the minimize behaviour).
     [[CodaTweakManager sharedManager] maintainScrollCollapse];

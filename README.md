@@ -680,6 +680,34 @@ beta1 的入口（控制器路径加导航项按钮）原样保留，只是删�
 
 **自检**：括号平衡（`{`/`}` 451/451、`(`/`)` 1771/1771、`[`/`]` 771/771）；v20→v21 的 diff 只有文件头 v21 说明、导航栏子视图方法改 tag 9003 + 删旧守卫、清理方法同时清 9001/9003、三个新方法（`navigationBarShowsDoneButton` / `viewSubtreeHasDoneButton` / `findSettingsNavBarWithDoneButton`）、`refreshSettingsEntryButton` 重构、v20 apply 改成只清理、定时器注释和 `findSettingsNavBar` 注释这几处；**不再有任何代码添加 tag 9001 按钮**（9001 只出现在清理和只读的可见性检查里），**不再有任何 miss 数门槛**（`< 2` 检查已删），**不再有任何代码添加 tag 9002 按钮**（`addSettingsEntryRootButtonToView` 已无调用方）；新方法里没有 `removeFromSuperview` / `collectAccessories` / `removeAccessory` / `isPlaying`；新代码不引用任何 Coda 类名和版本号。
 
+## v21 的 beta3 入口问题 + v22 的 1 项修复（2026-12-09，用户试 v21 后反馈）
+
+用户说：v21 在 beta3 上还是一样没有入口。
+
+### 诊断：为什么 v21 没生效
+
+v21 的前提在 beta3 上不成立：**根本没有一个能找到、能放得住按钮的 UINavigationBar**。
+
+1. **大标题模式下没有可匹配的导航栏——主因**。第一张截图是设置页顶部，大标题“设置”在左上角。iOS 26 的 SwiftUI NavigationStack 里，大标题是 SwiftUI 在滚动内容区渲染的，不在任何 UINavigationBar 的子树里；那个状态下的导航栏也没有 `topItem.title` 含“设置”、也没有栏内的“设置”标签，所以 `findNavigationBarWithSettingsTitleInView` 找不到栏。右上角的“完成”胶囊也是 SwiftUI 的 toolbar 项，渲染成毛玻璃胶囊，不是标准 UIBarButtonItem / UIButton / UILabel，`navigationBarShowsDoneButton` 也认不出来——pass 0（要“完成”）和 pass 1（只要标题）都在页面顶部同时失败，正好是用户一打开设置页、最先看入口的地方。
+2. **即使滚到小标题模式出现导航栏，外来子视图也放不住**。UINavigationBar 会在 SwiftUI 重渲染时重建/重排自己的内部层级，直接加进去的 UIButton 可能被丢掉或盖住，v21 每轮询“确保”的动作本身就不可靠。
+
+三条路（导航项、根视图、导航栏子视图）全都依赖 SwiftUI 的导航栏配合，在 beta3 上全都不配合。
+
+### 修法：按钮不进导航栏，改加到窗口上（tag 9004）
+
+（`src/CodaTweak.m`，只改 beta3 入口这一处；v17 的底部区域扫法、v19 的闪退修复和几何兜底定位、滚动收缩、播放控制、横竖屏分流、退出播放页过渡、冷启动播放状态，一行没动。）
+
+1. **检测不再要导航栏**：新方法 `settingsRootPageIsOpenInWindow:` 直接认窗口——(a) 一个可见的“设置”标题标签，且 frame 真的在屏幕内（`windowHasOnScreenSettingsTitle:`：大标题在顶部时算，滚出屏幕就不算，滚后导航栏里的小标题算；frame 检查让检测对滚动敏感）；(b) 窗口层级里任何地方有通用设置内容（`windowHierarchyContainsGenericSettingsKeyword:`，只用通用词 账号/登录/退出登录/检查更新/清除缓存/隐私/通用，可见不可见都算，滚出屏幕的行还在层级里）；(c) 子页面守卫：窗口里可见的导航栏有返回按钮就是进了子页面，不算根页；可见导航栏的非空标题不是“设置”也不是根页。**无视版本号**：不用类名、版本号、某一版特有的分区名。
+2. **按钮加到 key window 上**：`ensureWindowSettingsEntryButton` 每轮询（1 秒定时器 + viewDidAppear）跑一次。按钮是 UIButton（tag 9004，标题“x插件”，17pt），直接加为窗口的子视图，挂在窗口层级的最前面——SwiftUI 的导航项重建、根视图重渲染、导航栏重排全都碰不到它（它根本不在 SwiftUI 的层级里）。位置在屏幕左上角 x=12，纵向对齐“完成”按钮所在的行（能找到“完成”控件就取它的中心 Y，找不到就用安全区顶部 + 22），每轮询重新定位，横竖屏切换也跟得上。点按复用已有的 `settingsEntrySubviewButtonTapped:`（找到设置页控制器就 push 插件设置页，找不到就模态弹出）。
+3. **这不是悬浮 pill**：按钮只在设置页根页开着时存在，设置页一关、或进子页面（标题不再是“设置”、或出现返回按钮）就拆掉；它出现的位置就是之前要求的“设置左上角”，只是实现上挂在窗口上、不依赖导航栏。
+4. **不碰 beta1**：只有 v21 的导航栏子视图（tag 9003）**没有**可见地在位时，窗口按钮才会出现；beta1 上 9003 在位，窗口按钮一次都不会加。窗口按钮出现时，导航项里的“x插件”也会被清掉（`removeSettingsEntryNavItemFromSettingsVC`），所以任何版本上都不会出现两个“x插件”重叠。
+
+### 没动的东西
+
+beta1 的入口（控制器路径加导航项按钮 + v21 的导航栏子视图）原样保留；`findSettingsViewController` / 关键词表 / 5000 预算、`findSettingsNavBarWithDoneButton` / `addSettingsEntrySubviewButtonToNavBar:`（v21 的路，留着当第一选择）、v20 的 `genericSettingsRootView` / `addSettingsEntryRootButtonToView`（停用，留着备查）一行没动；v17 的底部区域扫法、v19 的闪退修复和几何兜底定位、滚动收缩、播放控制、横竖屏分流、退出播放页过渡、冷启动播放状态，一行没动。触发点（1 秒定时器和 viewDidAppear）只多了 `ensureWindowSettingsEntryButton` 一个调用，原有调用的顺序和内容不变。
+
+**自检**：括号平衡（`{`/`}` 479/479、`(`/`)` 1879/1879、`[`/`]` 820/820）；v21→v22 的 diff 只有文件头 v22 说明、`windowSettingsEntryButton` 属性、六个新方法（`settingsRootPageIsOpenInWindow` / `windowHasOnScreenSettingsTitle` / `windowHierarchyContainsGenericSettingsKeyword` / `settingsDoneButtonCenterYInWindow` / `ensureWindowSettingsEntryButton` / `removeWindowSettingsEntryButton`）、两个触发点的调用这几处；新代码里没有 `collectAccessories` / `removeAccessory` / `isPlaying` 调用（`isPlaying` 只出现在历史注释里）；新代码不引用任何 Coda 类名和版本号。
+
 ## v2 的底部灰带问题（已确认，v3 已修掉）
 
 v2 注入官方 0.1.6-beta1 后，三个胶囊确实出来了，但底部多了一条**整宽的浅灰带**（约 120pt 高），胶囊压在它上面。分叉版 yinfu beta2 里没有这条灰带——胶囊是直接浮在内容上的。
