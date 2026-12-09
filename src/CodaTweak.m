@@ -16,7 +16,11 @@
 //  Long-press the capsule: switch the bar style (original /
 //  scrollCollapse / Safari) in an action sheet — the in-app switcher,
 //  because a dylib cannot add a control to the app's own SwiftUI
-//  Settings page.
+//  Settings page. The same picker is also reachable from a "底栏样式"
+//  button added to the Settings page's navigation bar (v3, see
+//  refreshSettingsEntryButton): it is a nav-bar button, not a row in
+//  the settings list, because a dylib cannot insert a native row into
+//  a SwiftUI List.
 //
 //  Strategy (see ../ANALYSIS.md):
 //   - Hide the native UITabBarController tab bar (iOS 26 public API).
@@ -573,6 +577,7 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 @property (nonatomic, strong) NSTimer *nowPlayingTimer;
 @property (nonatomic, strong) NSTimer *installRetryTimer;
 @property (nonatomic, assign) NSInteger installRetryCount;
+@property (nonatomic, strong) NSTimer *settingsEntryTimer; // polls for the Settings page
 @property (nonatomic, assign) BOOL suppressCapsuleTap; // long-press fired: don't open Now Playing on lift
 
 @property (nonatomic, weak) UIButton *homeButton;
@@ -1096,10 +1101,11 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     [self presentStylePickerFromView:self.middleCapsule];
 }
 
-/// Action sheet with the three bar styles, current one checked.
+/// The style picker itself: three styles, current one checked.
 /// Selection writes UserDefaults (settings.bottomBarStyle) and takes
-/// effect immediately. Presented from the topmost view controller.
-- (void)presentStylePickerFromView:(UIView *)sourceView {
+/// effect immediately. Shared by the long-press (capsule) and the
+/// Settings-page nav-bar entry button.
+- (UIAlertController *)stylePickerAlert {
     NSString *current = [self readStyle];
     UIAlertController *alert =
         [UIAlertController alertControllerWithTitle:@"底栏样式"
@@ -1124,11 +1130,29 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     [alert addAction:[UIAlertAction actionWithTitle:@"取消"
                                               style:UIAlertActionStyleCancel
                                             handler:nil]];
+    return alert;
+}
+
+/// Present the picker anchored to the middle capsule (long-press path).
+- (void)presentStylePickerFromView:(UIView *)sourceView {
+    UIAlertController *alert = [self stylePickerAlert];
     // iPad popover anchor (no-op on iPhone, avoids a crash on iPad).
     UIPopoverPresentationController *pop = alert.popoverPresentationController;
     if (pop && sourceView) {
         pop.sourceView = sourceView;
         pop.sourceRect = sourceView.bounds;
+        pop.permittedArrowDirections = UIPopoverArrowDirectionDown;
+    }
+    UIViewController *vc = [self topViewController];
+    if (vc) [vc presentViewController:alert animated:YES completion:nil];
+}
+
+/// Present the picker anchored to the Settings-page nav-bar button.
+- (void)presentStylePickerFromBarButtonItem:(UIBarButtonItem *)item {
+    UIAlertController *alert = [self stylePickerAlert];
+    UIPopoverPresentationController *pop = alert.popoverPresentationController;
+    if (pop && item) {
+        pop.barButtonItem = item;
         pop.permittedArrowDirections = UIPopoverArrowDirectionDown;
     }
     UIViewController *vc = [self topViewController];
@@ -1141,6 +1165,95 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     UIViewController *vc = window.rootViewController;
     while (vc.presentedViewController) vc = vc.presentedViewController;
     return vc;
+}
+
+#pragma mark - Settings-page nav-bar entry (v3)
+
+/// The topmost visible view controller: follow presented view
+/// controllers, then the selected/top child of tab/nav controllers.
+- (UIViewController *)topVisibleViewController {
+    UIWindow *window = [self keyWindow];
+    UIViewController *vc = window.rootViewController;
+    while (vc) {
+        if (vc.presentedViewController) {
+            vc = vc.presentedViewController;
+            continue;
+        }
+        if ([vc isKindOfClass:[UINavigationController class]]) {
+            vc = ((UINavigationController *)vc).topViewController;
+            continue;
+        }
+        if ([vc isKindOfClass:[UITabBarController class]]) {
+            vc = ((UITabBarController *)vc).selectedViewController;
+            continue;
+        }
+        break;
+    }
+    return vc;
+}
+
+/// Is this the app's Settings page? On iPhone it is a sheet holding a
+/// NavigationStack whose root is a UIHostingController wrapping
+/// SettingsView, with navigation title "设置" (see the fork's
+/// LibraryView / MainWindow). Title is the primary signal; the
+/// hosting-controller class (or being inside a nav stack) confirms it.
+- (BOOL)isSettingsPageViewController:(UIViewController *)vc {
+    if (!vc) return NO;
+    NSString *title = vc.navigationItem.title;
+    if (![title isEqualToString:@"设置"]) return NO;
+    NSString *cls = NSStringFromClass([vc class]);
+    if ([cls containsString:@"HostingController"]) return YES;
+    if (vc.navigationController) return YES;
+    return NO;
+}
+
+/// Poll (1s) for the Settings page and make sure its navigation bar
+/// carries the "底栏样式" entry button. A dylib cannot insert a row
+/// into the app's SwiftUI settings list, so the nav-bar button is the
+/// closest "inside Coda's Settings" entry point. The button is added
+/// to the left side (the right side already holds the sheet's "完成"
+/// button); existing items are never clobbered, and if SwiftUI resets
+/// the nav item on a re-render the next poll re-adds it. Runs in any
+/// bar style, so the user can switch styles from Settings even when
+/// the bar is currently in the original style.
+- (void)startSettingsEntryTimer {
+    if (self.settingsEntryTimer) return;
+    __weak typeof(self) weakSelf = self;
+    self.settingsEntryTimer = [NSTimer scheduledTimerWithTimeInterval:1.0
+                                                              repeats:YES
+                                                                block:^(NSTimer *timer) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) { [timer invalidate]; return; }
+        [strongSelf refreshSettingsEntryButton];
+    }];
+}
+
+- (void)refreshSettingsEntryButton {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self refreshSettingsEntryButton]; });
+        return;
+    }
+    if (!self.enabled) return;
+    UIViewController *top = [self topVisibleViewController];
+    if (![self isSettingsPageViewController:top]) return;
+
+    UINavigationItem *navItem = top.navigationItem;
+    for (UIBarButtonItem *item in navItem.leftBarButtonItems) {
+        if ([item.title isEqualToString:@"底栏样式"]) return; // already there
+    }
+    UIBarButtonItem *entry =
+        [[UIBarButtonItem alloc] initWithTitle:@"底栏样式"
+                                         style:UIBarButtonItemStylePlain
+                                        target:self
+                                        action:@selector(settingsEntryButtonTapped:)];
+    NSMutableArray<UIBarButtonItem *> *left =
+        [navItem.leftBarButtonItems mutableCopy] ?: [NSMutableArray array];
+    [left addObject:entry];
+    navItem.leftBarButtonItems = left;
+}
+
+- (void)settingsEntryButtonTapped:(UIBarButtonItem *)sender {
+    [self presentStylePickerFromBarButtonItem:sender];
 }
 
 #pragma mark - Gesture delegate
@@ -1631,6 +1744,9 @@ __attribute__((constructor)) static void CodaTweakInit(void) {
         dispatch_async(dispatch_get_main_queue(), ^{
             [manager startInstallRetryTimer];
             [manager installIfNeeded];
+            // Poll for the Settings page so its nav bar gets the
+            // "底栏样式" entry button (v3).
+            [manager startSettingsEntryTimer];
         });
     }
 }
