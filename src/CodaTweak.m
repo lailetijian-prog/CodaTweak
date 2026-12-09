@@ -3263,7 +3263,7 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     // finger landing on the play/pause button must still count
     // towards the two fingers).
     if ([gestureRecognizer isKindOfClass:[UILongPressGestureRecognizer class]] &&
-        gestureRecognizer.numberOfTouchesRequired == 2) return YES;
+        [(UILongPressGestureRecognizer *)gestureRecognizer numberOfTouchesRequired] == 2) return YES;
     if ([touch.view isDescendantOfView:self.playPauseButton]) return NO;
     return YES;
 }
@@ -3280,7 +3280,7 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
 shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
     if ([gestureRecognizer isKindOfClass:[UILongPressGestureRecognizer class]] &&
-        gestureRecognizer.numberOfTouchesRequired == 2) return YES;
+        [(UILongPressGestureRecognizer *)gestureRecognizer numberOfTouchesRequired] == 2) return YES;
     return NO;
 }
 
