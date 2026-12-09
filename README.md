@@ -2,7 +2,7 @@
 
 目标：官方 Coda **0.1.6-beta1（build 15）**，bundle `wow.caicai.coda`，最低 iOS 16.0。不越狱：dylib 在打包时注入 IPA，安装时整个包重新签名（AltStore/SideStore）。
 
-## 状态（2026-12-09，v10 已重写，待 CI 编译）
+## 状态（2026-12-09，v11 已重写，待 CI 编译）
 
 - [x] 分析（`ANALYSIS.md`）——可行（带条件）。
 - [x] **地址验证（独立复核）**——所有 PlayerService 地址都用本地解析器从 Mach-O 符号表重新推导，并经反汇编确认。分析里有一处错误，已纠正（见下）。
@@ -26,7 +26,9 @@
 - [x] **v9 已重写**：小字位置修对（查找不再认 tab 栏 + 位置硬校验）、点胶囊进播放页彻底自检（加专用点按手势）、长按出插件设置整个删掉（见下节）。
 - [x] **v9 dylib 已编译并交付（2026-12-09）**，但真机上报 3 个问题（见“v10 的 3 项修复”；截图为证）。
 - [x] **v10 已重写**：滚动收缩档拆干净 + 心跳守卫、小字叠加整个取消、只改竖屏（横屏不动、旋转先复位再应用）、关闭播放页时 Safari 底栏立即出现（见下节）。
-- [ ] CI 编译 v10 dylib（macos-15）。
+- [x] **v10 dylib 已编译并交付（2026-12-09）**，但真机上报 2 个问题（见“v11 的 2 项修复”；截图为证）。
+- [x] **v11 已重写**：Safari 底栏冷启动重复（accessory 重试隐藏 + 胶囊行单入口）、退出播放页不再藏底栏 + 收缩回底栏的过渡（见下节）。
+- [ ] CI 编译 v11 dylib（macos-15）。
 - [ ] 真机验证（清单见“安装（给用户）”一节）。
 - [ ] 注入由用户自己做（不代劳）。
 
@@ -339,7 +341,45 @@ v3 之前是“滚动收缩按原始档处理（不实现）”，v4 实现了�
 
 **v10 修法——关闭时立即恢复**：`viewDidAppear` 交换里加调 `refreshBarVisibility`——播放页关掉的瞬间，底下的页面出现（`viewDidAppear`），胶囊立刻重新显示，不等 1 秒定时器。1 秒心跳里的 `maintainSafariBar`（最后也调 `refreshBarVisibility`）只作兜底。
 
-## 旧版 v1 为什么没效果（已确认，2026-12-09）
+> **v11 已取代这个做法（2026-12-09）**：v10 还是“播放页打开时藏胶囊、关掉时再显示”，`viewDidAppear` 要等关闭动画走完才触发，所以还是慢、也没有过渡。v11 改成播放页打开时根本不藏胶囊（见下节），关闭时胶囊本来就在那里，外加一个收缩回底栏的过渡。
+
+## v11 的 2 项修复（2026-12-09，用户试 v10 后反馈，带截图）
+
+### 1. Safari 样式首次进软件底栏就是重复的，切换一次横屏回来才正常
+
+**原因（两个）**：
+
+- **原生 accessory 没藏住，重影**：`hideAccessory` 只在 `applySafariStyle` 里跑一次。冷启动时 SwiftUI 还没渲染出 accessory，`locateAccessoryInView` 找不到，`accessoryView` 一直是 nil；而 `maintainSafariBar` 只在 `accessoryView` 非空时才重新藏——nil 就永远跳过。accessory 随后以 alpha 1 出现在磨砂胶囊正后方，它的歌名透过磨砂漏出来，就是截图里标题后面那层淡淡的“Re...scences”重影，accessory 的边缘也从胶囊两边露出来，看起来整个底栏是重复的。
+- **胶囊行不是单入口**：`showBarRow` 每次调用都会新建并激活一套 host↔window 约束；冷启动时窗口一换，旧的那套可能还活着，两套约束一起作用会把行的布局撑坏（左右按钮被压到胶囊上，截图里房子和音符图标就是这样叠上去的）。
+
+**v11 修法**：
+
+- **accessory 重试隐藏**：`maintainSafariBar` 里 `accessoryView` 为空时重新调 `hideAccessory` 定位一次（1 秒心跳 + 每次页面出现都跑），accessory 一渲染出来就藏掉；tab 栏改成无条件重藏（`CodaIsTabBarHidden` 的返回值在 SwiftUI 重渲染后可能撒谎，对已藏好的 tab 栏再设一次是视觉无操作）。
+- **胶囊行单入口**：`showBarRow` 里 host 已经装在当前窗口就直接返回、只刷新；换窗口时先停用存下来的旧约束（新增 `barHostWindowConstraints` 属性）再建新的；加之前先扫一遍窗口，把不是自己的 `CodaBarHostView` 删掉——窗口里永远只有一套胶囊行。`removePluginBar` 拆掉时也把存的约束清掉。
+
+**自检——冷启动全过程推演**：
+
+1. 插件加载（constructor）：`dispatch_async` 主队列 → 装 `viewDidAppear` / `viewWillAppear` 交换 → 启动 1 秒安装重试定时器 → `installIfNeeded`。此时 tab 栏控制器可能还没出现，重试定时器每秒再找，最多 15 次。
+2. 首次应用 Safari 样式：`applySafariStyle` → 藏 tab 栏 → `hideAccessory`（accessory 可能还没渲染出来，找不到就先不管，`accessoryView` 留空）→ `showBarRow` 新建 host + 行（唯一一次创建）→ 启动 Now Playing 定时器。
+3. 第一次 `viewDidAppear`：`maintainSafariBar` → tab 栏无条件重藏 → `accessoryView` 为空，重试 `hideAccessory`（accessory 渲染出来了就藏掉）→ `barHost` 已在窗口，`showBarRow` 直接返回，不重建。
+4. 第一次 1 秒心跳：同样三步，行已在位不重建；accessory 只要还没藏住就继续重试。
+5. 全程总共只建了一次 host、一套行；accessory 一出现就被藏掉，不会再有重影；窗口换了也只会停用旧约束、建一套新的。
+
+### 2. 退出播放页时底栏还是要隔一点时间生成，要求有退出收缩到底栏播放器的过渡
+
+**原因**：v10 还是“播放页打开时藏胶囊、关掉时再显示”，而 `viewDidAppear` 要等关闭动画走完才触发，所以胶囊还是慢半拍出现；而且胶囊是突然出现的，没有任何过渡。
+
+**v11 修法——播放页打开时根本不藏胶囊**：
+
+- `refreshBarVisibility` 不再藏胶囊（`barHost.hidden` 永远是 NO）。播放页是全屏盖在上面的，胶囊被它自己的视图盖住、实际上看不见；关闭时胶囊本来就在那里，不用等任何回调重新生成，也就不会慢。改管**层级**：有遮罩时把 host 沉到最上面那个 presented 视图下面（不会浮在播放页上面），没遮罩时把 host 浮到 tab 栏视图上面。两个顺序检查都是已正确就无操作。
+- **收缩过渡**：新增 `viewWillAppear` 交换。播放页被关闭时，底下页面的 `viewWillAppear` 在关闭动画**开始**时就触发（`viewDidAppear` 要等动画走完，太晚了），还带着 `transitionCoordinator`。`nowPlayingDismissalWillBeginFromViewController:` 只在真的有关闭进行时才跑（出现中的页面此时仍有 `presentedViewController`，普通 push 和首次出现都没有，不会误触发；`dismissalTransitionInFlight` 标志防重复）：胶囊行先缩到 0.92 倍 + 0.55 透明度，再跟着 `animateAlongsideTransition` 恢复到正常大小和不透明——下滑关闭时胶囊跟着播放页一起出现、长回原样；用户中途取消关闭，系统会自动把过渡动画倒回去。没有 transitionCoordinator 时退到 0.35 秒的淡入放大动画。
+
+### 打开和回收与别的样式一致（v11，用户补充要求）
+
+对照标准是原始版本和滚动收缩档：它们用的是原生 mini player accessory，打开和回收都是系统原生的。Safari 胶囊的打开和回收要和它们看起来、感觉起来一样：
+
+- **打开**：点 Safari 胶囊走的是 App 原生那条路（v9 修好的 `openNowPlayingViaRevealAtPoint`：先把原生界面短暂恢复出来，在窗口上 hit-test 到 accessory 自己的曲名按钮并触发它，再同步恢复插件界面）。触发的是 App 自己的曲名按钮，所以打开的动画和原生 mini player 点开时完全一致——插件没有自己的一套打开方式。
+- **回收**：关闭播放页时，播放页像原生那样收缩回到底栏播放器（mini player 胶囊）上——胶囊在关闭的瞬间就已经在那里（v11 不藏胶囊），还跟着关闭过渡一起出现（上节的 0.92 倍 + 0.55 透明度恢复到正常）。和原始版本/滚动收缩档的原生 accessory 回收看起来、感觉起来一样。
 
 v1 的 dylib 本身没有问题（Mach-O 有效、LC_ID_DYLIB 正确、注入干跑验证通过）。无效的根因是**注错了包**：
 

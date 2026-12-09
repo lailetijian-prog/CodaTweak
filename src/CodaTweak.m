@@ -349,6 +349,42 @@
 //      page under the dismissed sheet appears, the bar is back
 //      immediately — no waiting for the timer.
 //
+///  v11 fixes (2026-12-09, user report on v10 — two issues, screenshot):
+///   1. Safari bar DUPLICATED on cold start (first launch): the row
+///      looked doubled — side buttons pressed onto the capsule and
+///      the track title ghosted behind it — and one landscape
+///      rotation fixed it. Two causes, both fixed: (a) the native
+///      accessory was never hidden on cold start: hideAccessory
+///      runs once at install, before SwiftUI has rendered the
+///      accessory, so accessoryView stayed nil — and maintainSafariBar
+///      only re-hid when accessoryView was non-nil, so the accessory
+///      later appeared at alpha 1 right behind the frosted capsule
+///      and its title bled through as the ghost. v11 retries the
+///      locate-and-hide in maintainSafariBar (heartbeat + every page
+///      appearance) until the accessory is found, and re-asserts the
+///      tab-bar hidden state unconditionally (the isTabBarHidden
+///      getter can lie after a SwiftUI re-render). (b) the row build
+///      was not single-entry: showBarRow re-created and re-activated
+///      a fresh set of host<->window constraints on every call, so a
+///      cold-start window change could leave two sets live and break
+///      the row's layout. v11 makes showBarRow idempotent (already
+///      installed in this window → just refresh), stores the host's
+///      window constraints and deactivates them before re-attaching,
+///      and sweeps the window for any other CodaBarHostView before
+///      adding ours — exactly one row, ever.
+///   2. Now Playing exit: the bar still came back late, and there was
+///      no shrink-back transition. v11 stops hiding the bar while a
+///      modal is up entirely — the sheet's own view covers it, so it
+///      is already there underneath when the sheet starts sliding
+///      away (refreshBarVisibility now only manages z-order: host
+///      below the topmost presented view, above the tab bar's view).
+///      Plus a viewWillAppear swizzle: when a modal is being
+///      dismissed, the presenting VC's viewWillAppear fires at the
+///      START of the dismissal with a transitionCoordinator, and the
+///      bar row animates from scale 0.92 + alpha 0.55 back to full
+///      size alongside the dismissal — "the player shrinks back
+///      into the bottom bar".
+///
 //  STYLE SWITCHING (v9) — two ways:
 //   - "x插件" entry on the Settings page nav bar (left) → second-level
 //     settings page (pushed). This is the main entry.
@@ -1067,6 +1103,13 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 // v10: last known interface orientation (portrait-only rule).
 @property (nonatomic, assign) BOOL lastKnownPortrait;
 @property (nonatomic, assign) BOOL orientationKnown;
+// v11: the barHost's constraints against its window, stored so a
+// window change can deactivate the old set before activating a new
+// one (stale host<->window constraints are what broke the row's
+// layout on cold start); and a flag so the Now Playing dismissal
+// transition only runs once per dismissal.
+@property (nonatomic, strong) NSArray<NSLayoutConstraint *> *barHostWindowConstraints;
+@property (nonatomic, assign) BOOL dismissalTransitionInFlight;
 @property (nonatomic, assign) BOOL swipeUpHapticFired;
 @property (nonatomic, assign) BOOL slideNext; // pending slide direction: YES = next
 @property (nonatomic, assign) BOOL slidePending;
@@ -1471,6 +1514,13 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 /// references and stop the Now Playing timer. Used by
 /// restoreStockBar and by the heartbeat guard below.
 - (void)removePluginBar {
+    // v11: drop the stored host<->window constraints with the host,
+    // so a later rebuild never re-activates a set bound to the old
+    // window.
+    if (self.barHostWindowConstraints) {
+        [NSLayoutConstraint deactivateConstraints:self.barHostWindowConstraints];
+        self.barHostWindowConstraints = nil;
+    }
     [self.barHost removeFromSuperview];
     self.barHost = nil;
     self.barRow = nil;
@@ -1483,9 +1533,10 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 /// re-render can un-hide the tab bar behind the plugin's back,
 /// which is how the capsule and the native tab bar ended up
 /// on screen together (v9 screenshots). If the row itself went
-/// missing, rebuild it. refreshBarVisibility at the end lets the
-/// modal check decide: while Now Playing is up the bar stays
-/// hidden, the moment it dismisses the bar is back.
+/// missing, rebuild it. refreshBarVisibility at the end keeps the
+/// bar's z-order right (below any modal that is up, above the tab
+/// bar otherwise); the bar itself is never hidden any more (v11),
+/// so it is already there underneath when a modal dismisses.
 - (void)maintainSafariBar {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self maintainSafariBar]; });
@@ -1495,8 +1546,24 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     if (![[self readStyle] isEqualToString:kStyleSafari]) return;
     if (![self isPortraitInterface]) return;
     UITabBarController *tabs = self.tabBarController;
-    if (!CodaIsTabBarHidden(tabs)) CodaSetTabBarHidden(tabs, YES);
-    if (self.accessoryView && self.accessoryView.alpha != 0) {
+    // v11: hide the tab bar UNCONDITIONALLY here. The old code only
+    // set it when CodaIsTabBarHidden said NO, but that getter can
+    // report YES while SwiftUI has re-rendered the bar back in, so
+    // the bar stayed visible under the capsules. Setting hidden on
+    // an already-hidden bar is a visual no-op.
+    CodaSetTabBarHidden(tabs, YES);
+    // v11: retry the accessory hide when it was never located.
+    // On cold start hideAccessory runs before SwiftUI has rendered
+    // the accessory, so accessoryView is nil — and the old guard
+    // (accessoryView && alpha != 0) skipped the hide forever after
+    // that. The accessory then appeared at alpha 1 right behind
+    // the frosted capsule, and its title bled through as the ghost
+    // "Re...scences" in the v10 screenshot. Retrying here (1s
+    // heartbeat + every page appearance) hides it the moment it
+    // renders.
+    if (!self.accessoryView) {
+        [self hideAccessory];
+    } else if (self.accessoryView.alpha != 0) {
         self.accessoryView.alpha = 0;
     }
     if (!self.barHost) [self showBarRow];
@@ -1743,14 +1810,43 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
             [library.heightAnchor constraintEqualToConstant:kSideButtonDiameter],
         ]];
     }
+    // v11: single-entry build. If the host is already installed in
+    // THIS window, there is nothing to build — just refresh. The old
+    // code fell through to the re-attach branch on every call, and
+    // every call created and activated a FRESH set of host<->window
+    // constraints; a cold-start window change could leave two sets
+    // live at once and break the row's layout (side buttons pressed
+    // onto the capsule, v10 screenshot).
+    if (self.barHost && self.barHost.superview == window) {
+        [self refreshTabButtons];
+        [self refreshBarVisibility];
+        return;
+    }
     if (self.barHost.superview != window) {
+        // Drop the previous host<->window set before attaching to
+        // (possibly) a new window — stale constraints bound to the
+        // old window must never survive a move.
+        if (self.barHostWindowConstraints) {
+            [NSLayoutConstraint deactivateConstraints:self.barHostWindowConstraints];
+            self.barHostWindowConstraints = nil;
+        }
+        // Defense: a stale CodaBarHostView from an earlier install
+        // path must never share the window with the new one. There
+        // is only one manager and one host by construction, so any
+        // other host view here is a leak — remove it.
+        for (UIView *v in [window.subviews copy]) {
+            if ([v isKindOfClass:[CodaBarHostView class]] && v != self.barHost) {
+                [v removeFromSuperview];
+            }
+        }
         [window addSubview:self.barHost];
-        [NSLayoutConstraint activateConstraints:@[
+        self.barHostWindowConstraints = @[
             [self.barHost.leadingAnchor constraintEqualToAnchor:window.leadingAnchor],
             [self.barHost.trailingAnchor constraintEqualToAnchor:window.trailingAnchor],
             [self.barHost.topAnchor constraintEqualToAnchor:window.topAnchor],
             [self.barHost.bottomAnchor constraintEqualToAnchor:window.bottomAnchor],
-        ]];
+        ];
+        [NSLayoutConstraint activateConstraints:self.barHostWindowConstraints];
         [self.barHost setNeedsLayout];
         [self.barHost layoutIfNeeded];
     }
@@ -2505,8 +2601,9 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 /// user's own tap point when it falls inside the accessory,
 /// otherwise the accessory's 25%-width track-summary point. If
 /// the trigger opens Now Playing, the sheet covers the restored
-/// UI; refreshBarVisibility hides the capsule while the modal is
-/// up. Every path restores the plugin's UI, success or failure,
+/// UI (v11: the capsule is never hidden, it just sits underneath
+/// the sheet, and the dismissal transition shrinks it back).
+/// Every path restores the plugin's UI, success or failure,
 /// so a failed attempt leaves Safari mode exactly as it was.
 - (BOOL)openNowPlayingViaRevealAtPoint:(CGPoint)pointInWindow {
     UITabBarController *tabs = self.tabBarController;
@@ -2575,8 +2672,8 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     // Restore synchronously, before the next redraw: the tab bar
     // never visibly flashes, and Safari mode is exactly as it was.
     // (If Now Playing opened, the sheet covers the restored UI
-    // anyway, and refreshBarVisibility hides the capsule while
-    // the modal is up.)
+    // anyway — v11: the capsule stays underneath it, never hidden,
+    // and the dismissal transition shrinks it back.)
     if (tabBarWasHidden) CodaSetTabBarHidden(tabs, YES);
     if (self.accessoryView) {
         self.accessoryView.hidden = accessoryWasHidden;
@@ -2983,16 +3080,107 @@ static void collectAccessibleElementsInView(UIView *view,
     return @"Coda";
 }
 
-/// Hide the bar while a modal (e.g. Now Playing) is presented over
-/// the tabs, so it does not float above the sheet.
+/// Bar visibility (v11 — rewritten). The bar is NEVER hidden any
+/// more: while a modal (e.g. Now Playing) is up, the modal's own
+/// view covers the bar, so the bar is invisible in practice — and
+/// when the modal dismisses, the bar is already there underneath,
+/// so it appears the instant the sheet starts sliding away instead
+/// of waiting for a timer tick or a viewDidAppear callback (the v10
+/// "comes back late" bug). Hiding it was also what made a
+/// shrink-back transition impossible: there was nothing to animate.
+/// What this method manages now is Z-ORDER only: while a modal is
+/// up the host must sit BELOW the topmost presented view, so it
+/// never floats above the sheet; when no modal is up the host must
+/// sit above the tab bar's own view. Both checks are no-ops when
+/// the order is already right.
 - (void)refreshBarVisibility {
     if (!self.barHost) return;
-    BOOL modalUp = NO;
     UIWindow *window = [self hostWindow];
-    if (window.rootViewController.presentedViewController) modalUp = YES;
-    if (self.tabBarController.presentedViewController) modalUp = YES;
-    if (self.tabBarController.selectedViewController.presentedViewController) modalUp = YES;
-    self.barHost.hidden = modalUp;
+    if (!window || self.barHost.superview != window) return;
+    self.barHost.hidden = NO;
+    UIViewController *top = [self topmostPresentedViewControllerInWindow:window];
+    UIView *topView = top ? top.view : nil;
+    if (topView && topView.superview == window) {
+        NSUInteger hostIdx = [window.subviews indexOfObject:self.barHost];
+        NSUInteger topIdx = [window.subviews indexOfObject:topView];
+        if (hostIdx != NSNotFound && topIdx != NSNotFound && hostIdx > topIdx) {
+            [window insertSubview:self.barHost belowSubview:topView];
+        }
+    } else {
+        UIView *tabsView = self.tabBarController.view;
+        if (tabsView && tabsView.superview == window) {
+            NSUInteger hostIdx = [window.subviews indexOfObject:self.barHost];
+            NSUInteger tabsIdx = [window.subviews indexOfObject:tabsView];
+            if (hostIdx != NSNotFound && tabsIdx != NSNotFound && hostIdx < tabsIdx) {
+                [window bringSubviewToFront:self.barHost];
+            }
+        }
+    }
+}
+
+/// The topmost presented view controller in this window, or nil when
+/// no modal is up. (rootViewController is the tab bar controller in
+/// Coda, so the chain covers sheets presented from the tabs.)
+- (UIViewController *)topmostPresentedViewControllerInWindow:(UIWindow *)window {
+    UIViewController *vc = window.rootViewController ?: self.tabBarController;
+    if (!vc || !vc.presentedViewController) return nil;
+    while (vc.presentedViewController) vc = vc.presentedViewController;
+    return vc;
+}
+
+/// Now Playing dismissal shrink-back (v11). Called from the
+/// viewWillAppear swizzle: when a modal is being dismissed, the
+/// presenting VC's viewWillAppear fires at the START of the
+/// dismissal, with a transitionCoordinator. The bar row starts
+/// slightly shrunk + faded and animates back to full size
+/// alongside the dismissal, so it reads as "the player shrinks
+/// back into the bottom bar" — the native Apple Music feel. This
+/// only runs when a modal is actually being dismissed: at
+/// viewWillAppear time the presenting VC still has a
+/// presentedViewController, while pushes and first appearances
+/// have none, so they never trigger it. No-op outside Safari
+/// portrait, and deduped by dismissalTransitionInFlight (several
+/// VCs' viewWillAppear can fire for one dismissal).
+- (void)nowPlayingDismissalWillBeginFromViewController:(UIViewController *)vc {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self nowPlayingDismissalWillBeginFromViewController:vc]; });
+        return;
+    }
+    if (!self.enabled || !self.tabBarController) return;
+    if (![[self readStyle] isEqualToString:kStyleSafari]) return;
+    if (![self isPortraitInterface]) return;
+    if (!self.barHost || !self.barRow) return;
+    if (self.dismissalTransitionInFlight) return;
+    if (!vc.presentedViewController) return;
+    self.dismissalTransitionInFlight = YES;
+    // Start slightly shrunk + faded. The sheet still covers the bar
+    // at this point, so nothing pops visibly — it is revealed as the
+    // sheet slides away, growing back to full size.
+    self.barRow.transform = CGAffineTransformMakeScale(0.92, 0.92);
+    self.barRow.alpha = 0.55;
+    void (^restore)(void) = ^{
+        self.barRow.transform = CGAffineTransformIdentity;
+        self.barRow.alpha = 1.0;
+    };
+    id<UIViewControllerTransitionCoordinator> coordinator = vc.transitionCoordinator;
+    if (coordinator) {
+        // Tracks the dismissal progress, including an interactive
+        // swipe-down drag; if the user cancels the dismissal the
+        // system reverses the alongside animation for us.
+        [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+            restore();
+        } completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+            restore();
+            self.dismissalTransitionInFlight = NO;
+        }];
+    } else {
+        [UIView animateWithDuration:0.35 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+            restore();
+        } completion:^(BOOL finished) {
+            restore();
+            self.dismissalTransitionInFlight = NO;
+        }];
+    }
 }
 
 #pragma mark - Notifications
@@ -3019,6 +3207,7 @@ static void collectAccessibleElementsInView(UIView *view,
 /// window, not just the key window's hierarchy.
 @interface UIViewController (CodaTweakAppear)
 - (void)codaTweak_viewDidAppear:(BOOL)animated;
+- (void)codaTweak_viewWillAppear:(BOOL)animated;
 @end
 
 @implementation UIViewController (CodaTweakAppear)
@@ -3032,14 +3221,27 @@ static void collectAccessibleElementsInView(UIView *view,
     // (the new page's render can reset the minimize behaviour).
     [[CodaTweakManager sharedManager] maintainScrollCollapse];
     // v10: the moment a page appears — including the page under a
-    // just-dismissed Now Playing sheet — the Safari bar must be
-    // back immediately, not on the next 1s timer tick
-    // (refreshBarVisibility un-hides it now that no modal is up).
+    // just-dismissed Now Playing sheet — the Safari bar's z-order
+    // is fixed (v11: the bar is never hidden any more, it is
+    // already underneath the sheet when it dismisses).
     // Also re-assert orientation / Safari state / leaked-row cleanup.
     [[CodaTweakManager sharedManager] refreshBarVisibility];
     [[CodaTweakManager sharedManager] handleOrientationIfChanged];
     [[CodaTweakManager sharedManager] maintainSafariBar];
     [[CodaTweakManager sharedManager] removeLeakedPluginBarIfNeeded];
+}
+
+/// v11: viewWillAppear swizzle — the dismissal-transition trigger.
+/// viewWillAppear fires at the START of a dismissal (unlike
+/// viewDidAppear, which fires after the animation is done), with a
+/// transitionCoordinator, so the bar row can animate back
+/// alongside the sheet sliding away. The manager method itself
+/// decides whether a modal is actually being dismissed.
+- (void)codaTweak_viewWillAppear:(BOOL)animated {
+    // After the exchange, this selector holds the ORIGINAL
+    // implementation — this call is NOT recursion at runtime.
+    [self codaTweak_viewWillAppear:animated];
+    [[CodaTweakManager sharedManager] nowPlayingDismissalWillBeginFromViewController:self];
 }
 
 @end
@@ -3056,6 +3258,21 @@ static void CodaInstallViewDidAppearSwizzle(void) {
         Class cls = [UIViewController class];
         Method orig = class_getInstanceMethod(cls, @selector(viewDidAppear:));
         Method replacement = class_getInstanceMethod(cls, @selector(codaTweak_viewDidAppear:));
+        if (orig && replacement) {
+            method_exchangeImplementations(orig, replacement);
+        }
+    });
+}
+
+/// v11: same exchange for viewWillAppear: — the dismissal-transition
+/// trigger (see codaTweak_viewWillAppear: above). Installed once,
+/// next to the viewDidAppear swizzle.
+static void CodaInstallViewWillAppearSwizzle(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Class cls = [UIViewController class];
+        Method orig = class_getInstanceMethod(cls, @selector(viewWillAppear:));
+        Method replacement = class_getInstanceMethod(cls, @selector(codaTweak_viewWillAppear:));
         if (orig && replacement) {
             method_exchangeImplementations(orig, replacement);
         }
@@ -3114,6 +3331,9 @@ __attribute__((constructor)) static void CodaTweakInit(void) {
             // not just on the 1s poll (beta3's Settings page must be
             // caught the moment it opens).
             CodaInstallViewDidAppearSwizzle();
+            // v11: viewWillAppear swizzle — the Now Playing
+            // dismissal shrink-back transition trigger.
+            CodaInstallViewWillAppearSwizzle();
             [manager startInstallRetryTimer];
             [manager installIfNeeded];
             // Poll for the Settings page so its nav bar gets the
