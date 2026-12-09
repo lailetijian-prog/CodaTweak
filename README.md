@@ -28,11 +28,12 @@
 - [x] **v10 已重写**：滚动收缩档拆干净 + 心跳守卫、小字叠加整个取消、只改竖屏（横屏不动、旋转先复位再应用）、关闭播放页时 Safari 底栏立即出现（见下节）。
 - [x] **v10 dylib 已编译并交付（2026-12-09）**，但真机上报 2 个问题（见“v11 的 2 项修复”；截图为证）。
 - [x] **v11 已重写**：Safari 底栏冷启动重复（accessory 重试隐藏 + 胶囊行单入口）、退出播放页不再藏底栏 + 收缩回底栏的过渡（见下节）。
-- [x] **v11 dylib 已编译并交付（2026-12-09）**，但真机上报 2 个问题（见“v12/v13 废弃 + v14 的 2 项修复”；截图为证）。
+- [x] **v11 dylib 已编译并交付（2026-12-09）**，但真机上报 2 个问题（见“v12/v13/v14 废弃 + v15 的 2 项修复”；截图为证）。
 - [x] **v12 已废弃（2026-12-09）**：修了 beta3 被 strip 的误判（beta3 其实有完整符号表），但滚动收缩被改坏、beta3 入口还是没有，用户说还不如 v11。v12 不发。
 - [x] **v13 已废弃（2026-12-09）**：从 v11 出发只改两处，但 Safari 胶囊直接没了、只剩长条，beta3 还是没有入口。原因已确认（见“v14 的 2 项修复”第 1 条）。v13 不发。
-- [x] **v14 已重写**：从 v11 出发、只改两处——长条播放器改成**从视图层级里移除**（不再 alpha 藏），beta3 设置入口改成**导航栏子视图按钮 + 修正后的关键词**（见下节）。v12/v13 的改动一律不带过来。
-- [ ] CI 编译 v14 dylib（macos-15）。
+- [x] **v14 已废弃（2026-12-09）**：从 v11 出发、只改两处——长条改成从视图层级移除，但真机上 Safari 底栏还是重叠。removeFromSuperview 跟 SwiftUI 拔河，App 一重建 accessory，移除就永远慢一拍。用户说 v9 的 Safari 底栏是对的。v14 不发。
+- [x] **v15 已重写**：从 v11 出发、只改两处——Safari 藏法**恢复 v9 的 alpha 0 留原位**，只补**一行补丁**（缓存的 accessory 一旦脱离窗口就重新定位）；beta3 设置入口沿用 v14 的修法（它是对的，见下节）。v12/v13/v14 的改动一律不带过来。
+- [ ] CI 编译 v15 dylib（macos-15）。
 - [ ] 真机验证（清单见“安装（给用户）”一节）。
 - [ ] 注入由用户自己做（不代劳）。
 
@@ -439,6 +440,34 @@ v13（提交 216f709）从 v11 出发只改两处，但真机上 Safari 胶囊�
 - **导航栏兜底改做法**：v13 的兜底是无条件跑，但它改的是 `topItem.leftBarButtonItems`——SwiftUI 会按视图的 toolbar 状态重建导航项，手动加的按钮会被抹掉。v14 改成在可见的设置导航栏上**直接加一个 UIButton 子视图**（tag 9001，左上角）——导航栏的子视图不受 SwiftUI 导航项重建影响。找栏分两步：先看标题（`topItem.title` 或栏里的“设置”文字）；标题找不到，再按内容找（哪个窗口的层级里有设置行，就用它最前面的可见导航栏，从最前面往后搜，免得预算耗在底下 tab 的内容上）。
 - **防误触**：只有没返回按钮的栏才加子视图按钮（push 进去的子页面有返回箭头，加上去会盖住它——那种页面本来就由控制器那条路处理）；栏上已有“x插件”导航项时不重复加；设置页一关、或用户在设置里进了子页面（返回按钮出现），按钮就被拆掉，不会留在别的页面上。
 - **beta1 不动**：beta1 上已有的控制器路径入口原样保留；导航栏兜底只在控制器路径找不到设置页时才跑。
+
+## v12/v13/v14 废弃 + v15 的 2 项修复（2026-12-09，用户试 v14 后反馈）
+
+### v14 废弃原因
+
+v14（提交 13aa96a）从 v11 出发只改两处，把长条改成 `removeFromSuperview` 从层级里移除，但真机上 Safari 底栏还是重叠。removeFromSuperview 跟 SwiftUI 拔河：App 一重建 accessory，移除就永远慢一拍，新 accessory 贴出来、旧记录还指着已死的视图。用户说 **v9 的 Safari 底栏是对的**。v14 废弃，dylib 不发。
+
+### 考古结论（v9 是对的，重叠从 v10 开始）
+
+代码考古对照了 v2–v14 每个版本藏长条的做法：
+
+- **v9 的藏法 = alpha 0 留在原位**：视图还在、只是不可见，不跟 SwiftUI 的状态打架；点胶囊的 reveal 路径和无障碍播放控制还能找到它；不会漏 transform 到别的样式。定位器也是 v9 的：只搜 `tabs.view`、**跳过整个 UITabBar 子树**、必须有封面或文字内容才认。v9 的 Safari 底栏在真机上是对的。
+- **v10 加了 `maintainSafariBar` 心跳守卫**，但守卫里留了一个 stale 引用盲点：`if (!self.accessoryView)` 只在缓存为空时才重找。SwiftUI 重建 accessory 后，旧视图可能还活着（弱引用非空）却已脱离窗口，守卫就永远跳过重找，新 accessory 以 alpha 1 贴在胶囊后面——这就是 v10 之后一直重叠的根因。
+- **v12/v13/v14 的藏法本身就是错的**：v12 是 collect-all + translate（漏进滚动收缩）；v13 是 host-window 兜底（把插件自己的胶囊行当 accessory 藏掉）；v14 是 removeFromSuperview（跟 SwiftUI 拔河）。全部丢掉。
+
+### 1. Safari 底栏重叠（v15：恢复 v9 藏法 + 一行补丁）
+
+**修法**：
+
+- **藏法恢复 v9**：`hideAccessory`、`locateAccessoryInView`、`viewLooksLikeAccessory`、`subtreeContainsImageOrLabel` 四个函数和 v9 **逐字节相同**（diff 验证过）。alpha 0 留原位，不用 translate、不用 removeFromSuperview、不用 collect-all；只搜 `tabs.view`，不进 tab 栏子树、不搜 host window；`hideAccessory` 只从 `applySafariStyle` 触发（切档、安装、激活、默认值变、旋转），不让心跳直接调它。
+- **只补一行**（真正的根因）：`maintainSafariBar` 里 `if (!self.accessoryView)` 改成 **`if (!self.accessoryView || !self.accessoryView.window)`**。缓存的 accessory 一旦 detached（SwiftUI 重建了新的），就清掉、调 `hideAccessory` 重新定位并藏新的。`hideAccessory` 本身已经是 `.window` 感知的，这行补丁只是让每秒跑的守卫也用上同一判断。
+- **保留 v11 的**：`showBarRow` 单入口 + 换窗口先停用旧约束 + 清掉别的 host；`maintainSafariBar` 的 tab 栏无条件重藏；`refreshBarVisibility` 的层级排序（永不隐藏 host，只调顺序）；v10 的横竖屏分流 + `handleOrientationIfChanged`；v8 的 `maintainScrollCollapse`。滚动收缩、播放控制、横竖屏、退出播放页过渡、长按删除，一行没动。
+
+**自检**：括号平衡（`{`/`}`、`(`/`)`、`[`/`]` 各自相等）；v11→v15 的 diff 只有文件头 v15 说明、maintainSafariBar 一行补丁、设置检测三处（关键词、预算、导航栏兜底）这几个区域；二进制里没有 `removedAccessory`、`collectAccessories`、`removeAccessoryView`、host-window 兜底的残留；`hideAccessory` 等四个函数与 v9 逐字节相同。
+
+### 2. 0.1.6-beta3 还是没有插件入口（v15 沿用 v14 的修法，它是对的）
+
+v14 的入口修法没动坏、方向是对的，v15 原样沿用：关键词修正（去掉“杂项”/“关于”/“版本号”，加上“音乐账号”/“自动混音”/“自定义源”/“存储空间”/“同步设置”/“开源”）、搜索预算 1000 → 5000、导航栏兜底在可见设置导航栏上直接加 UIButton 子视图（tag 9001，左上角）而不是改 `topItem.leftBarButtonItems`。beta1 的控制器路径入口原样不动。细节见上一节第 2 条。
 
 ## v2 的底部灰带问题（已确认，v3 已修掉）
 
