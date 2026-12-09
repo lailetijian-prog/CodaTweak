@@ -703,6 +703,17 @@ v24 的全窗口双指手势、同时识别、v19 的底部区域扫法、冷启
 
 **自检**：括号平衡（`{`/`}` 417/417、`(`/`)` 1671/1671、`[`/`]` 731/731）；v24→v25 的 diff 只有文件头 v25 说明、常量 `kCodaBundleID` 改成 `kCodaExecutableName = @"CodaIOS"`、`checkTargetApp` 改读 `CFBundleExecutable`、constructor 注释改成“executable name only”这几处；源码里没有 `bundleIdentifier` 残留（只剩注释里一句说明性的 `wow.caicai.coda`）。
 
+## v1.25 只改两处文字（2026-12-09，从 v25 出发，版本号命名为 v1.25）
+
+用户确认 v25 能用了，要求改两处文字：
+
+1. **插件设置菜单页顶部的大标题**：从“底栏样式”改成 **“CodaTweak v1.25”**。两处入口（设置页点“x插件”push 进来、双指长按 modal 弹出）是同一个页面类 `CodaPluginSettingsViewController`，改 `init` 里的一处 `self.title` 就都改了。标题下面的小灰字分组标题（`titleForHeaderInSection:`）**不动**，继续是“底栏样式”。
+2. **Safari 风格说明**：最下面那句说明加一句“左右滑动切歌”，改成 **“Safari 风格：竖屏底栏收成小胶囊，左推荐、右音乐库，中间上划进探索，左右滑动切歌”**。
+
+**没动的东西**：除了上面两处文字和文件头/README 的 v1.25 说明，v25 的其他东西一行没动——bundle ID 门槛（已改成认主程序可执行文件名 `CodaIOS`）、全窗口双指手势、同时识别、v19 的底部区域扫法、冷启动播放状态安全守卫、几何兜底定位、滚动收缩、播放控制、横竖屏分流、退出播放页过渡、beta1 入口。
+
+**自检**：括号平衡；v25→v1.25 的 diff 只有 `self.title` 改成 `@"CodaTweak v1.25"`、页脚说明加“，左右滑动切歌”、文件头和 README 的 v1.25 说明这几处；构建出的 dylib 二进制里能找到 `CodaTweak v1.25` 和 `左右滑动切歌` 两个字符串。
+
 ## v2 的底部灰带问题（已确认，v3 已修掉）
 
 v2 注入官方 0.1.6-beta1 后，三个胶囊确实出来了，但底部多了一条**整宽的浅灰带**（约 120pt 高），胶囊压在它上面。分叉版 yinfu beta2 里没有这条灰带——胶囊是直接浮在内容上的。

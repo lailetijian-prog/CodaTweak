@@ -723,6 +723,12 @@
 //  bar (e.g. the yinfu fork) will show TWO sets of bars on top of
 //  each other; the plugin is meant for official Coda, which has no
 //  Safari bar of its own.
+//
+//  v1.25 — TEXT ONLY (from v25, nothing else changed):
+//  The plugin settings page title is now "CodaTweak v1.25" (was
+//  "底栏样式"); the section header above the picker stays "底栏样式".
+//  The Safari caption gained "，左右滑动切歌". The plugin version
+//  is now called v1.25.
 //  Playback addresses are resolved at runtime, in this order:
 //   1. Look up the four PlayerService symbols in the running binary's
 //      own Mach-O symbol table (LC_SYMTAB; the binary is not stripped,
@@ -1448,9 +1454,12 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 /// The plugin's own settings page, opened from the "x插件" entry in
 /// Coda's Settings page (pushed onto the Settings navigation stack).
 /// It mirrors the fork's Settings > 杂项 > 底栏样式
-/// section exactly: title "底栏样式", a segmented picker
+/// section exactly: title "CodaTweak v1.25" (v1.25: renamed from
+/// "底栏样式" so the plugin version is visible), a segmented picker
 /// 原始版本 / 滚动收缩 / Safari 风格, and the caption
-/// "Safari 风格：竖屏底栏收成小胶囊，左推荐、右音乐库，中间上划进探索".
+/// "Safari 风格：竖屏底栏收成小胶囊，左推荐、右音乐库，中间上划进探索，左右滑动切歌".
+/// The section header above the picker stays "底栏样式" — only the
+/// page title was renamed.
 /// Switching to Safari shows the same confirmation dialog as the
 /// fork: title "Safari 风格底栏", message "向上滑动播放胶囊进入探索页",
 /// buttons "确认开启" / "取消" (cancel keeps the previous style).
@@ -1467,7 +1476,7 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleGrouped];
     if (!self) return nil;
-    self.title = @"底栏样式";
+    self.title = @"CodaTweak v1.25";
     return self;
 }
 
@@ -1509,7 +1518,7 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    return @"Safari 风格：竖屏底栏收成小胶囊，左推荐、右音乐库，中间上划进探索";
+    return @"Safari 风格：竖屏底栏收成小胶囊，左推荐、右音乐库，中间上划进探索，左右滑动切歌";
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
