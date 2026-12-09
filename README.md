@@ -721,18 +721,6 @@ v24 的全窗口双指手势、同时识别、v19 的底部区域扫法、冷启
 
 问题（v1.25，用户 2026-12-09 报）：切后台再回来后，滚动不收缩，点一次底下三个按钮才恢复。触发条件是切后台回来，不是冷启动。三个漏点：(1) 1 秒心跳定时器是 `scheduledTimer`（默认 run-loop 模式，拖动时不跑），改成 `timerWithTimeInterval` + `NSRunLoopCommonModes`；(2) `maintainScrollCollapse` 信任缓存的 tab 栏控制器，切后台回来 SwiftUI 重建根视图后引用就 stale 了，改成每次先 `refreshTabBarController`（从 key window 根重新找）；(3) 旧的读值再设信任了 getter（SwiftUI 管的 getter 会撒谎），改成无条件设 `.onScrollDown`。另外新增 `UIApplicationWillEnterForegroundNotification` 监听，切回前台时重设一次（getter 已是 2 时 toggle：先 `.never`、0.05 秒后再设回 `.onScrollDown`，因为同值重设是 no-op；0.4 秒后再 assert 一次）。不模拟点 tab。修法只设 `tabBarMinimizeBehavior`，不直接藏任何视图，所以不会再把整个底栏藏掉；切回原始版本 tab 栏照常恢复。设置页标题改成 `CodaTweak v1.26`。这一版只发 dylib，不建 GitHub Release。
 
-### v1.26 再修（2026-12-10，在重做版 `8ec2c3c` 上只修下面两处，版本号仍是 v1.26）
-
-重做版发出后主人报了两个问题。
-
-**问题 1：切后台回来，滚动收缩还是要点一次 tab 才行。** 重做版的“切回前台重设”没有生效。诊断：重设只改了 `tabBarMinimizeBehavior` 的**值**，值本来已经是 `.onScrollDown`，同值重设是 no-op；toggle（`.never` → 0.05 秒后 `.onScrollDown`）也只改值，不重建原生机制和当前滚动视图之间的**接线**——只有点 tab（重新选中）才会重建这条接线，所以点一次 tab 才恢复。分叉版没有这个问题，因为它是在 SwiftUI 里**声明式**地设 `.tabBarMinimizeBehavior(...)`（`IOSMainWindow.swift` 第 1141 行），SwiftUI 每次重渲染都会重新应用；插件是命令式地设值，SwiftUI 不替它管。toggle 还按 getter 分支（getter 已是 2 才 toggle），而 getter 是会撒谎的（v11 教训），所以那次 toggle 也可能根本没跑。
-
-修法（兜底，不动原生机制）：插件自己再做一层手动滚动收缩。0.15 秒轮询（`NSRunLoopCommonModes`，拖动时也跑）读主滚动视图的 `contentOffset`，累计下滚 ≥ 24pt 就 `setTabBarHidden:YES` 藏 tab 栏，累计上滚 ≥ 8pt 或回到顶部就 `setTabBarHidden:NO` 恢复（阈值和分叉版 `BottomChromeScrollObserver` 一致）。只在滚动收缩样式、竖屏时跑；切到 Safari / 原始版本 / 横屏就停。幂等守卫保证不和原生机制打架：只在 tab 栏处于正常位置（frame 在底部、没被原生最小化）且没被藏过时才藏；只在 `isTabBarHidden == YES`（确实是插件藏的）时才恢复——原生最小化的 tab 栏 `isTabBarHidden` 是 NO，所以兜底永远不会把原生最小化的栏再拉出来。只设 `tabBarMinimizeBehavior` 相关状态、不直接藏任何视图，所以第一版 v1.26“整个底栏消失”的回归不会重现；切回原始版本 tab 栏照常恢复。轮询不用 KVO，没有观察者生命周期导致的闪退风险。不模拟点 tab。
-
-**问题 2：Safari 样式，第一次进 app、没放音乐时，点中间播放器胶囊进不了播放页——修不了，等主人决定。** 诊断结论（已核实，不是猜测）：点胶囊本身是通的——分叉源码里胶囊是 `Button(action: trackSummaryTapped)`（`GlassTabBar.swift` 第 246 行），`trackSummaryTapped` 调 `showNowPlaying()`；但 `showNowPlaying()` 开头就是 `guard player.hasCurrentTrack else { return }`（第 499–504 行），注释写明“没放过歌的时候没有播放页可开”——冷启动 `currentTrack` 是 nil（`hasCurrentTrack` 就是 `currentTrack != nil`，`PlayerService.swift:259`），App 自己的代码拒绝开页。插件没法绕过这道 guard：直接解析官方 beta1 / beta3 的 Mach-O 符号表，`PlayerService.showNowPlaying` 只有 getter（`Sbvg`，beta1 `0x1004b66b4`、beta3 `0x100579190`），**没有 setter 符号（`Sbvs`）**——`@Published` 的 setter 被内联进调用方了，插件调不到；直接写 `@Published` 的存储会跳过 publisher 通知，v18 的 `isPlaying` thunk 闪退就是前车之鉴，不能碰。点过一次播放之后能进，也是因为这时 `currentTrack` 有了、guard 通过了——和插件的 reveal 路径无关。分叉版同样有这个限制（同一份 guard）。所以这处**不做代码改动**，点胶囊也不会变成开始播放。等主人决定：要么接受“没放音乐时点胶囊不进播放页”（和官方 / 分叉行为一致），要么以后在分叉版里改这道 guard。
-
-**自检**：括号平衡（`{`/`}` 450/450、`(`/`)` 1831/1831、`[`/`]` 773/773）；和 `8ec2c3c` 的 diff 只有新增的手动滚动收缩兜底（238 行新增、0 行删除）+ 本 README 段落；问题 2 无代码改动；版本号、标题、入口、双指长按、Safari 胶囊、播放控制一行没动；这一版只发 dylib，不建 GitHub Release。
-
 ## v2 的底部灰带问题（已确认，v3 已修掉）
 
 v2 注入官方 0.1.6-beta1 后，三个胶囊确实出来了，但底部多了一条**整宽的浅灰带**（约 120pt 高），胶囊压在它上面。分叉版 yinfu beta2 里没有这条灰带——胶囊是直接浮在内容上的。
