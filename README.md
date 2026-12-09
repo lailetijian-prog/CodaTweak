@@ -2,7 +2,7 @@
 
 目标：官方 Coda（已在 0.1.6-beta1 和 0.1.6-beta3 上验证），最低 iOS 16.0；只认主程序可执行文件名 `CodaIOS`，不认 bundle ID 和版本号。不越狱：dylib 在打包时注入 IPA，安装时整个包重新签名（AltStore/SideStore）。
 
-## 状态（2026-12-09，v1.25，已发布）
+## 状态（2026-12-10，v1.26，待构建）
 
 - [x] 分析（`ANALYSIS.md`）——可行（带条件）。
 - [x] **地址验证（独立复核）**——所有 PlayerService 地址都用本地解析器从 Mach-O 符号表重新推导，并经反汇编确认。分析里有一处错误，已纠正（见下）。
@@ -50,6 +50,7 @@
 - [x] **v24 dylib 已编译并交付（2026-12-09）**，但真机上报：beta3 上双指长按还是没反应——根因后来确认是 bundle ID 门槛，不是手势问题（见“v25 的 bundle ID 门槛去掉”）。
 - [x] **v25 已重写并交付（2026-12-09）**：bundle ID 门槛改成认主程序可执行文件名 `CodaIOS`，改包名也能用（见下节）。
 - [x] **v1.25 已重写并交付（2026-12-09），用户确认能用**：只改两处文字——菜单页顶部标题改成“CodaTweak v1.25”，Safari 说明加了“左右滑动切歌”（见下节）。**v1.25 已在 GitHub 发布（Release v1.25，含 dylib 附件）。**
+- [ ] **v1.26 进行中（2026-12-10）**：两件事——（1）iOS 16–25 老底栏路子（见“v1.26 按系统版本走不同的路”）；（2）iOS 26 滚动收缩切后台回来失效的修复（见同节）。iOS 16–25 那条路**没有真机验证**（这边和主人都没有 iOS 16–25 设备，主人手机是 iOS 26）。
 - [ ] 注入由用户自己做（不代劳）。
 
 ## v4 的 5 项修复（2026-12-09，用户试 v3 后反馈）
@@ -714,6 +715,49 @@ v24 的全窗口双指手势、同时识别、v19 的底部区域扫法、冷启
 **没动的东西**：除了上面两处文字和文件头/README 的 v1.25 说明，v25 的其他东西一行没动——bundle ID 门槛（已改成认主程序可执行文件名 `CodaIOS`）、全窗口双指手势、同时识别、v19 的底部区域扫法、冷启动播放状态安全守卫、几何兜底定位、滚动收缩、播放控制、横竖屏分流、退出播放页过渡、beta1 入口。
 
 **自检**：括号平衡；v25→v1.25 的 diff 只有 `self.title` 改成 `@"CodaTweak v1.25"`、页脚说明加“，左右滑动切歌”、文件头和 README 的 v1.25 说明这几处；构建出的 dylib 二进制里能找到 `CodaTweak v1.25` 和 `左右滑动切歌` 两个字符串。
+
+## v1.26 按系统版本走不同的路 + 滚动收缩切后台回来失效的修复（2026-12-10，从 v1.25 出发）
+
+### 一、iOS 16–25 老底栏路子（从 yinfu 搬过来）
+
+**背景**：插件只在 iOS 26 上生效。dylib 本身按最低 iOS 16.0 编译、能加载，但样式不生效：Safari 胶囊用 iOS 26 的 `UIGlassEffect`，滚动收缩用 iOS 26 的 `tabBarMinimizeBehavior`，最关键的是官方 Coda 在 iOS 16–25 上不用 `UITabBarController`，用的是老式自定义底栏，插件找不到 tab 栏就没法藏、没法换。yinfu 分叉版自己写了 iOS 16–25 的老底栏适配，所以它的 Safari 栏在 iOS 16 上也能用——老路就是从 yinfu 搬过来的。
+
+**分流判断（运行时特征检测，不写版本号）**：`installIfNeeded` 在 key window 根控制器里找 `UITabBarController`。找到了 → iOS 26 那条路，一行不动；找不到、但根控制器视图已经在窗口里 → 进 legacy 模式（`legacyMode = YES`，根视图记下来）。以后 Coda 出新版、系统出新版，都不会因为版本号写死而失效。
+
+**老底栏的结构（fork 源码 `IOSMainWindow.swift` 的 `customTabInterface` / `legacyBottomBar`，官方 beta1/beta3 二进制里也都有 `customTabInterface`、`legacyOverlay`、`GlassTabBar`、`IOSMiniPlayerBar`，同源 0.1.5 代码，结构对得上）**：根 `UIHostingController` 里一个底部对齐的 `ZStack`，上面是三页的 GeometryReader 分页（ZStack 偏移除页，不是 ScrollView 分页——所以主滚动视图不在分页 ScrollView 里），下面是 `legacyBottomBar`：一个 `VStack(spacing: 8)`，`IOSMiniPlayerBar(presentation: .legacyOverlay)`（52pt）在上，`GlassTabBar`（64pt）在下，左右边距 12pt，底边距 6pt——整个铬条约 130pt 高。Safari 档 fork 根本不画这个 VStack，改画 `SafariStyleBottomBar`；滚动收缩档只收 `GlassTabBar`（offset +70、透明度 0），mini player 一直留着；原始档整条一直显示。
+
+**老路的做法（`src/CodaTweak.m` 的 "Legacy bottom bar" 一节，只加老路，iOS 26 的路不动）**：
+
+- **找栏**：按 frame + 内容找，不认类名、不认版本号。铬条 = 底部锚定（底边离容器底 ≤110pt）、高 100–160pt（fork 的是 124pt；mini player 单独 52pt、tab 栏单独 64pt，都进不了这个区间）、宽 ≥ 容器 80%；多个匹配时取离底边最近的，SwiftUI 的包装层共享同一 frame 时最外层先命中。tab 栏部分 = 高 50–80pt、宽 ≥ 铬条一半、底边离铬条底 ≤8pt（fork 的 tab 栏 64pt，贴着 VStack 底部）；mini player 部分 = 高 40–70pt、宽 ≥ 一半、底边离铬条底 ≥30pt（fork 的 mini player 52pt，离底 72pt = 8 间距 + 64 tab 栏），且子树里有封面或文字内容。缓存的视图一旦脱离窗口就重新定位（v15 的 stale 引用教训）。
+- **藏栏**：**alpha 0 留在原位**，绝对不 `removeFromSuperview`（v14 的教训：删了 SwiftUI 会重建，永远慢一步），也不 translate（v12 的教训）。Safari 档藏整条铬条，再跑一遍 v17 的底部区域 frame 扫法当兜底；滚动收缩档只藏 tab 栏部分，mini player 留着；原始档整条恢复（alpha 回 1、缓存清掉、扫法藏掉的视图恢复）。
+- **滚动收缩（老路）**：iOS 16–25 没有原生 `.onScrollDown`，所以用 v4/v6 的老办法——0.2 秒轮询主滚动视图的 `contentOffset`，阈值就是 fork 的 `BottomChromeScrollObserver` 的：向下累计 24pt 藏 tab 栏、向上累计 8pt 或回顶部恢复、切 tab 恢复。轮询定时器用 `timerWithTimeInterval` 建、加到 `NSRunLoopCommonModes`（v6 的教训：`scheduledTimer` 只在默认 run-loop 模式跑，手指拖着的时候根本不触发）。主滚动视图 = 根视图里最大的竖向 UIScrollView（高 >300pt、内容比可视区高 50pt 以上、宽 ≥ 容器 80%），不下钻进 ScrollView（页面里的横向货架不是主滚动视图）。每轮还做一致性检查：SwiftUI 重渲染把 tab 栏 alpha 恢复成 1 时，不用等再滚 24pt，下一轮直接重新藏掉。
+- **切 tab**：先把铬条原位恢复（alpha 回 1、胶囊藏掉、扫法恢复），按无障碍激活 tab 项（标签含“推荐/探索/音乐库”优先，兜底是左右排序后的三个按钮按位置取），同一 run-loop 回合内立刻恢复隐藏——和点胶囊进播放页的 reveal 路一个做法，铬条不会闪一下。App 自己处理选中/重选回顶（fork 的 `onReselect`）。切 tab 后 tab 栏恢复显示（fork 的 `reset()`）。
+- **点胶囊进播放页 / 左右滑切歌 / 上滑进探索**：进播放页走老路 reveal（铬条恢复 → 在 mini player 的 25% 轨道点上用窗口真实 hitTest → 点 UIControl / 触发 tap 手势 / 最宽按钮 → 同步恢复隐藏）；`ensureAccessoryView` 在 legacy 下返回老 mini player，所以点按手势、tap 手势、最宽按钮、播放控制的无障碍路径都不用改；播放控制继续走现成的运行时符号解析（PlayerService 地址按版本解析，本来就是版本无关的）。双指长按调设置、设置左上角“x插件”入口是窗口/UIKit 层面的，不依赖 tab 栏，老系统上照常能用。胶囊本身继续走现成的 `showBarRow`，`hostWindow` 在 legacy 下回落到根视图的窗口。
+- **老系统上的胶囊是扁平灰色，不是液态玻璃**：`UIGlassEffect` 是 iOS 26 的 API，老系统上不存在，代码里已有的兜底（回落到系统材质）会生效，胶囊是扁平灰色。这是系统限制，接受它。
+
+**⚠️ iOS 16–25 没有真机验证**：这边没有 iOS 16–25 的设备，主人手机也是 iOS 26（iPhone Air）。上面每一步的推理都按 fork 源码 + 官方二进制符号核对过、代码自检过，但老系统那条路**没有在真机上跑过**，需要主人用 iOS 16–25 的设备测试后才能确认。不要对外说老系统已验证。
+
+**没动 iOS 26 的路**：tab 栏藏法、accessory 处理、冷启动播放状态守卫、几何兜底定位、横竖屏分流、退出播放页过渡、beta1 入口、双指长按、v25 的可执行文件名门槛 `CodaIOS`，一行不动——只有一个例外：滚动收缩的修复（见下一节），那是主人报的 iOS 26 问题，必须修。
+
+### 二、滚动收缩切后台回来失效（iOS 26，v1.25，主人 2026-12-09 报）
+
+**症状（以最后一次纠正为准）**：切到后台、再切回前台之后，滚动收缩失效，滚动不收缩；**点一次底下三个按钮里的任意一个，滚动收缩就恢复正常**。关键词是“有时候”——不是每次都坏，是间歇性的。**触发条件是切后台回来，不是冷启动**（主人先说“重进软件也是一样”，后来纠正“好像不是重进软件一样，是切后台回来会这样”，以切后台回来为准，不要按冷启动修）。
+
+**诊断（三个漏点，都在 `maintainScrollCollapse` / 心跳定时器 / 前台通知这条线上）**：
+
+1. **心跳定时器在拖动时不跑**：1 秒心跳是用 `scheduledTimerWithTimeInterval` 建的，只在默认 run-loop 模式跑，手指拖动时（`UITrackingRunLoopMode`）根本不触发——v6 修过这个问题，v7 改原生 `.onScrollDown` 时把轮询机制整个删了，这个教训也跟着丢了。如果 `.onScrollDown` 刚好在一次滚动前被重置，整次滚动都带着失效的行为跑，栏就不收，要等下一次滚动才恢复。
+2. **tab 栏控制器引用会 stale**：`installIfNeeded` 只在激活 / 窗口出现 / 有上限的重试定时器里重新找控制器，心跳和 `viewDidAppear` 一直信任缓存的指针。SwiftUI 在切后台回来重建根视图、换掉 `UITabBarController` 时，缓存的指针就脱离了窗口，之后每次 maintain 都在给一个死的实例读写行为，屏幕上的栏一直保持默认行为。这是 v15 的 accessory stale 引用同款问题。
+3. **读值再设信任了 getter**：旧的 `maintainScrollCollapse` 先读 `tabBarMinimizeBehavior`，只有 ≠2 才设。v11 已经证明过 SwiftUI 管的 getter 会撒谎（`isTabBarHidden` 报告的值和实际不一致），getter 说 2、实际没生效时，修复就永远跳过。
+4. **为什么点 tab 能修好**：iOS 26 把 `.onScrollDown` 挂到当前 tab 的滚动视图上，是在**行为值变化**或**tab 重新选中**时才重新接线。切后台回来把接线拆了，之后再设一次同样的值（2→2）对系统来说是 no-op，不重新接线；点一次 tab 重新选中了 tab，系统重新接线，于是生效。——所以修法不是“模拟点 tab”（不真的点按钮、不切 tab），而是**让行为值真的变化一次**，达到同样的重新接线效果。
+
+**修法（只针对 iOS 26 的滚动收缩路径，老系统那条路按自己的轮询来，两边不混）**：
+
+1. **心跳定时器改进 `NSRunLoopCommonModes`**：`startSettingsEntryTimer` 改用 `timerWithTimeInterval` 建、加到 `NSRunLoopCommonModes`，拖动时心跳也跑。
+2. **`maintainScrollCollapse` 先刷新控制器、再无条件重设**：每次先 `refreshTabBarController`（从 key window 根重新找，只认在窗口里的新控制器；找不到时不清空缓存），然后**无条件**设 `.onScrollDown`（同样值再设一次视觉上是 no-op，没有代价）。
+3. **切回前台时主动 toggle 重设**：`CodaTweakInit` 注册 `UIApplicationWillEnterForegroundNotification` → `foregroundWillReturn:`，立即调一次 `reassertScrollCollapseAfterForeground`，0.4 秒后再调一次（SwiftUI 在激活后会重渲染、可能把行为再重置一次）。`reassertScrollCollapseAfterForeground` 里：getter 已经是 2 时，先设 `.never`、0.05 秒后再设回 `.onScrollDown`（两次变化落在不同 run-loop 回合，不会被合并；回设前再核对一次样式还是滚动收缩、还是竖屏、控制器还在）；getter 不是 2 时直接设 2（本身就是一次变化，不用 toggle）。只在滚动收缩档、竖屏、非 legacy 时跑。
+4. `viewDidAppear` 本来每次页面出现都调 `maintainScrollCollapse`，加上刷新控制器 + 无条件重设后，切 tab、进出播放页也会重新 assert。
+
+**自检（主人点 tab 能修好的四种情况都要能收缩，不用点 tab）**：切后台回来后直接滚、切档后直接滚、切 tab 后再滚、进出播放页后再滚。——以上是代码推理的自检，真机验证等主人测。
 
 ## v2 的底部灰带问题（已确认，v3 已修掉）
 
