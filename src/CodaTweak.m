@@ -416,6 +416,54 @@
 ///      dead keywords dropped, budget 1000 → 5000, nav-bar
 ///      fallback adds a UIButton subview (tag 9001) instead of
 ///      leftBarButtonItems.
+///
+///  v16 fix (2026-12-09, user report on v15 — Safari bar STILL
+///  overlapping on cold start, but one landscape rotation fixes
+///  it, exactly the v10 symptom): v15's one-line patch did not
+///  cover the real cold-start case. Diagnosis — why rotation
+///  fixes it but the heartbeat does not:
+///   * Rotation runs restoreStockBar (landscape), which clears
+///     the accessoryView cache UNCONDITIONALLY (accessoryView =
+///     nil), and the portrait re-apply then does a FRESH locate
+///     and hides the accessory that is actually on screen.
+///   * The heartbeat never clears the cache except when it is
+///     nil or detached (.window == nil). accessoryView is a WEAK
+///     reference; SwiftUI can rebuild the accessory and keep the
+///     OLD view alive in a window (an off-screen hosting
+///     container still attached to the window hierarchy), so the
+///     weak ref stays non-nil AND .window stays non-nil — the
+///     v15 guard skips the re-search forever. The heartbeat then
+///     keeps setting alpha 0 on the stale twin while the new
+///     accessory sits at alpha 1 behind the frosted capsule
+///     (the ghost title). The cold-start locate can poison the
+///     cache this way: it runs while SwiftUI is still settling
+///     and can grab a transient / first-of-two hosting view.
+///   * Rotation also rebuilds the plugin row from scratch
+///     (removePluginBar → showBarRow); the heartbeat never does
+///     (barHost non-nil → skip). Secondary — the ghost title is
+///     the accessory, and refreshBarVisibility already puts the
+///     capsules above tabs.view, so this is not a z-order bug.
+///  Fix (only the cold-start / heartbeat path, nothing else):
+///  maintainSafariBar, AFTER its normal steps, checks whether
+///  overlap is STILL visible in Safari portrait — any
+///  effectively-visible accessory-like view under tabs.view
+///  (hasVisibleAccessoryInView: same subtree and match as the
+///  locator, but it looks for a view with alpha > 0, not hidden,
+///  in a window, no alpha-0/hidden ancestor — the cache can
+///  miss a second visible twin), or a tab bar that still looks
+///  visible (tabBarLooksVisible: getter OR the tab bar view
+///  itself — the getter can lie, v11). If overlap is found, it
+///  clears the possibly-poisoned cache (accessoryView = nil,
+///  exactly what rotation gets from restoreStockBar) and runs
+///  the FULL Safari apply (applySafariStyle: hide tab bar +
+///  fresh hideAccessory + showBarRow), with a 3s cooldown so a
+///  persistent locate failure cannot re-apply every second.
+///  Nothing else changes: the hide method is still v9's alpha 0
+///  in place, the locator is still v9's, no translate, no
+///  removeFromSuperview, no collect-all, no host-window search,
+///  no tab-bar-subtree descent. scrollCollapse, playback,
+///  orientation split, dismissal transition and the beta3 entry
+///  are untouched.
 ///  v12 DISCARDED: collect-all + translate broke scrollCollapse
 ///  and did not fix beta3's entry; user said worse than v11.
 ///  v13 DISCARDED: host-window fallback hid the plugin's own
@@ -1121,6 +1169,10 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 @property (nonatomic, strong) UIView *barRow;               // the 3-element row
 @property (nonatomic, strong) NSLayoutConstraint *barRowBottomConstraint;
 @property (nonatomic, weak) UIView *accessoryView;          // located mini-player accessory
+// v16: last time the overlap-triggered full Safari re-apply ran
+// (3s cooldown so a persistent locate failure cannot re-apply
+// every heartbeat tick).
+@property (nonatomic, strong) NSDate *lastSafariOverlapReapplyTime;
 @property (nonatomic, copy) NSString *currentStyle;
 @property (nonatomic, strong) NSTimer *nowPlayingTimer;
 @property (nonatomic, strong) NSTimer *installRetryTimer;
@@ -1614,6 +1666,32 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     }
     if (!self.barHost) [self showBarRow];
     [self refreshBarVisibility];
+    // v16: cold-start overlap — the steps above are piecemeal and
+    // cannot recover when the cached accessoryView points at a
+    // stale twin (in a window, so the v15 guard skips the
+    // re-search) while the accessory actually on screen sits at
+    // alpha 1. Rotation fixes it because restoreStockBar clears
+    // the cache unconditionally and the portrait re-apply does a
+    // fresh locate. Do the same here — but ONLY when overlap is
+    // actually still visible after the maintain steps above, so
+    // a healthy bar is never touched: clear the possibly-poisoned
+    // cache (exactly what rotation gets from restoreStockBar)
+    // and run the FULL Safari apply (hide tab bar + fresh
+    // hideAccessory + showBarRow). 3s cooldown so a persistent
+    // locate failure cannot re-apply on every heartbeat tick;
+    // once the re-apply fixes it, the next tick sees no overlap
+    // and does nothing.
+    BOOL overlapStillVisible = [self tabBarLooksVisible:tabs] ||
+        [self hasVisibleAccessoryInView:tabs.view topContainer:tabs.view];
+    if (overlapStillVisible) {
+        NSDate *now = [NSDate date];
+        if (!self.lastSafariOverlapReapplyTime ||
+            [now timeIntervalSinceDate:self.lastSafariOverlapReapplyTime] >= 3.0) {
+            self.lastSafariOverlapReapplyTime = now;
+            self.accessoryView = nil;
+            [self applySafariStyle];
+        }
+    }
 }
 
 /// Leak guard (1s heartbeat + every page appearance): in any style
@@ -1797,6 +1875,55 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         if ([self subtreeContainsImageOrLabel:sub remaining:remaining]) return YES;
     }
     return NO;
+}
+
+/// v16: is there still a VISIBLE accessory-like view under
+/// tabs.view? Detection for the cold-start overlap — the cached
+/// accessoryView can point at a stale twin that is in a window
+/// but is not the view on screen, so hideAccessory's cache check
+/// never re-searches and the accessory actually on screen stays
+/// at alpha 1. A scan for ANY visible accessory catches that
+/// case. Same subtree and match as the locator (tabs.view only —
+/// never the host window, the plugin's own barHost lives there;
+/// never descend into the UITabBar subtree), but it only counts
+/// a view that is effectively visible: alpha > 0, not hidden, in
+/// a window, with no alpha-0 / hidden ancestor up to the
+/// container. A hidden subtree is skipped entirely — nothing in
+/// it can overlap.
+- (BOOL)hasVisibleAccessoryInView:(UIView *)view topContainer:(UIView *)topContainer {
+    for (UIView *sub in view.subviews) {
+        if (sub.hidden) continue;
+        if ([sub isKindOfClass:[UITabBar class]]) continue;
+        if (sub.window && sub.alpha > 0 &&
+            [self viewLooksLikeAccessory:sub inContainer:topContainer]) {
+            BOOL effectivelyVisible = YES;
+            for (UIView *ancestor = sub.superview;
+                 ancestor && ancestor != topContainer;
+                 ancestor = ancestor.superview) {
+                if (ancestor.hidden || ancestor.alpha <= 0) {
+                    effectivelyVisible = NO;
+                    break;
+                }
+            }
+            if (effectivelyVisible) return YES;
+        }
+        if ([self hasVisibleAccessoryInView:sub topContainer:topContainer]) return YES;
+    }
+    return NO;
+}
+
+/// v16: does the native tab bar still look visible? The
+/// isTabBarHidden getter can lie after a SwiftUI re-render
+/// (v11), so check the tab bar view itself too: in a window,
+/// not hidden, alpha > 0, frame on screen.
+- (BOOL)tabBarLooksVisible:(UITabBarController *)tabs {
+    if (!CodaIsTabBarHidden(tabs)) return YES;
+    UITabBar *bar = tabs.tabBar;
+    if (!bar || !bar.window || bar.hidden || bar.alpha <= 0) return NO;
+    UIWindow *window = bar.window;
+    CGRect frameInWindow = [bar.superview convertRect:bar.frame toView:window];
+    if (!CGRectIntersectsRect(frameInWindow, window.bounds)) return NO;
+    return YES;
 }
 
 #pragma mark - Bar row (three separate elements, beta2 design)
