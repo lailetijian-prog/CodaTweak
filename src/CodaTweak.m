@@ -1,6 +1,6 @@
 //
 //  CodaTweak.m
-//  Safari-style bottom bar dylib for official Coda — v3.
+//  Safari-style bottom bar dylib for official Coda — v4.
 //
 //  Pure Objective-C + C. No Swift. No hook of SwiftUI structs.
 //  Design copied from the fork (yinfu) 0.1.6-beta2 (build 23) Safari bar:
@@ -20,7 +20,55 @@
 //  button added to the Settings page's navigation bar (v3, see
 //  refreshSettingsEntryButton): it is a nav-bar button, not a row in
 //  the settings list, because a dylib cannot insert a native row into
-//  a SwiftUI List.
+//  a SwiftUI List. v4 adds a floating "底栏样式" pill at the bottom of
+//  the Settings page as a guaranteed fallback, and a long-press on the
+//  native tab bar as a second way back (see "STYLE SWITCHING" below).
+//
+//  v4 fixes (2026-12-09, user report on v3):
+//   1. Settings entry never appeared: v3's Settings detection only
+//      followed presented/nav/tab view controllers, so it never reached
+//      the Settings page — the Settings sheet's root is a
+//      UIHostingController wrapping a NavigationStack, and the real
+//      Settings view lives in an INNER UIHostingController inside that
+//      NavigationStack's own UINavigationController (a CHILD of the
+//      sheet root). v4 searches recursively (presented + children) and
+//      accepts several signals (title contains "设置"). If the nav-bar
+//      button still cannot be added or rendered, a floating "底栏样式"
+//      pill is shown at the bottom of the Settings page instead.
+//   2. Long-press style switch was a one-way trip: switching to
+//      "original" removed the capsules (nothing left to long-press),
+//      the Settings entry was missing (fix 1), and Settings.bundle was
+//      never added. v4 fixes the Settings entry (the main way back)
+//      and adds a long-press on the NATIVE tab bar as a backup — the
+//      tab bar is always visible in original/scrollCollapse, so the
+//      user can always long-press it to switch back.
+//   3. scrollCollapse now implemented (v4): a 0.1s poll watches the
+//      main content scroller's contentOffset; ~24pt of sustained
+//      downward scrolling hides the native tab bar, ~8pt of upward
+//      scrolling or returning to the top shows it again — mirroring
+//      the fork's BottomChromeScrollObserver thresholds. Only the tab
+//      bar collapses; the mini-player accessory stays visible.
+//   4. Liquid glass (v4): the capsules used UIBlurEffect
+//      SystemMaterial, which renders as flat grey on iOS 26, not
+//      liquid glass. v4 uses UIGlassEffect (iOS 26, looked up at
+//      runtime — this dylib is built against an older SDK with no
+//      UIGlassEffect symbol), falling back to the system material on
+//      older iOS. Same as the fork's .glassEffect(.regular).
+//   5. Side icons (v4): the plugin guessed SF Symbols ("house" and a
+//      "coda.library.stack" that is not a real SF Symbol, so it fell
+//      back to "square.stack"). The 音乐库 glyph is a custom-drawn
+//      icon in Coda, so guessing can never match it. v4 reads the
+//      real images from the running app's own UITabBar items
+//      (tabBar.items[0].image = 推荐, items[2].image = 音乐库) and
+//      uses those, so the icons are Coda's originals by construction.
+//
+//  STYLE SWITCHING (v4) — four ways, so the user can always get back:
+//   - Long-press the middle capsule (Safari style).
+//   - Long-press the native tab bar (original / scrollCollapse style).
+//   - Settings page nav-bar "底栏样式" button (any style; fallback:
+//     a floating "底栏样式" pill at the bottom of the Settings page).
+//   - System Settings → Coda → 底栏样式 (Settings.bundle, must be
+//     added to the IPA at injection time).
 //
 //  Strategy (see ../ANALYSIS.md):
 //   - Hide the native UITabBarController tab bar (iOS 26 public API).
@@ -163,6 +211,38 @@ static const CGFloat kSwipePredictedDistance = 72.0;
 static const CGFloat kDragLiftFactor = 0.35;     // pill follows the finger
 static const CGFloat kDragLiftMax = 20.0;
 static const CGFloat kMarqueeSpeed = 30.0;       // pt per second
+
+#pragma mark - Liquid glass (iOS 26 UIGlassEffect, runtime lookup)
+
+/// The glass effect for the three capsules. On iOS 26 this is the real
+/// liquid-glass UIGlassEffect — the same as the fork's
+/// .glassEffect(.regular) — looked up at runtime, because this dylib
+/// is built against an older SDK (macos-15 / Xcode 16) that has no
+/// UIGlassEffect symbol at all. On older iOS it falls back to the
+/// system material blur. (v4: the v2/v3 capsules used SystemMaterial,
+/// which renders as flat grey on iOS 26, not liquid glass.)
+static UIVisualEffect *CodaGlassEffect(void) {
+    static UIVisualEffect *cached = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Class glassClass = NSClassFromString(@"UIGlassEffect");
+        if (glassClass) {
+            UIVisualEffect *effect = nil;
+            SEL glassEffectSel = NSSelectorFromString(@"glassEffect");
+            if ([glassClass respondsToSelector:glassEffectSel]) {
+                effect = ((id (*)(id, SEL))objc_msgSend)(glassClass, glassEffectSel);
+            }
+            if (!effect) {
+                effect = [[glassClass alloc] init];
+            }
+            if ([effect isKindOfClass:[UIVisualEffect class]]) cached = effect;
+        }
+        if (!cached) {
+            cached = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial];
+        }
+    });
+    return cached;
+}
 
 #pragma mark - PlayerService bridge (runtime-resolved addresses)
 
@@ -578,7 +658,15 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 @property (nonatomic, strong) NSTimer *installRetryTimer;
 @property (nonatomic, assign) NSInteger installRetryCount;
 @property (nonatomic, strong) NSTimer *settingsEntryTimer; // polls for the Settings page
+@property (nonatomic, strong) UIButton *floatingSettingsEntry; // fallback entry pill on the Settings page
+@property (nonatomic, strong) NSDate *navBarButtonFirstAddedDate; // grace period before the fallback pill shows
 @property (nonatomic, assign) BOOL suppressCapsuleTap; // long-press fired: don't open Now Playing on lift
+@property (nonatomic, assign) BOOL tabBarLongPressInstalled; // long-press on the native tab bar (way back)
+@property (nonatomic, strong) NSTimer *scrollMonitorTimer; // scrollCollapse: 0.1s contentOffset poll
+@property (nonatomic, weak) UIScrollView *scrollObservedView; // the main content scroller being watched
+@property (nonatomic, assign) CGFloat scrollLastY; // last polled contentOffset.y
+@property (nonatomic, assign) CGFloat scrollDownAccum; // sustained downward scroll since last direction change
+@property (nonatomic, assign) CGFloat scrollUpAccum; // sustained upward scroll since last direction change
 
 @property (nonatomic, weak) UIButton *homeButton;
 @property (nonatomic, weak) UIButton *libraryButton;
@@ -698,7 +786,42 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     if (!tabs) return; // not ready yet; the retry timer / next activation retries
     self.tabBarController = tabs;
 
+    // Backup way back (v4): long-press the native tab bar to switch
+    // styles. In original/scrollCollapse our capsules are gone, so
+    // the capsule long-press cannot be used — the tab bar is the
+    // always-visible surface the user can long-press to switch back.
+    [self installTabBarLongPress];
+
     [self applyCurrentStyle];
+}
+
+/// Long-press the native tab bar: open the style picker. The tab bar
+/// is visible in original/scrollCollapse (our capsules are gone
+/// there), so this is the backup route back to Safari when the
+/// capsule long-press has nothing to press. cancelsTouchesInView is
+/// NO so normal tab taps are untouched; the picker only fires after
+/// a 0.6s hold.
+- (void)installTabBarLongPress {
+    UITabBarController *tabs = self.tabBarController;
+    if (!tabs || !tabs.tabBar) return;
+    if (self.tabBarLongPressInstalled) return;
+    UILongPressGestureRecognizer *press =
+        [[UILongPressGestureRecognizer alloc] initWithTarget:self
+                                                      action:@selector(handleTabBarLongPress:)];
+    press.minimumPressDuration = 0.6;
+    press.cancelsTouchesInView = NO;
+    press.delegate = self;
+    [tabs.tabBar addGestureRecognizer:press];
+    self.tabBarLongPressInstalled = YES;
+}
+
+- (void)handleTabBarLongPress:(UILongPressGestureRecognizer *)press {
+    if (press.state != UIGestureRecognizerStateBegan) return;
+    UIImpactFeedbackGenerator *gen =
+        [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+    [gen prepare];
+    [gen impactOccurred];
+    [self presentStylePickerFromView:press.view];
 }
 
 - (NSString *)readStyle {
@@ -719,26 +842,50 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     if (!self.enabled || !self.tabBarController) return;
 
     NSString *style = [self readStyle];
+    NSString *previousStyle = self.currentStyle;
     self.currentStyle = style;
 
     if ([style isEqualToString:kStyleSafari]) {
+        [self stopScrollMonitor];
         [self applySafariStyle];
+    } else if ([style isEqualToString:kStyleScrollCollapse]) {
+        // Stock bar (tab bar + accessory visible), then the scroll
+        // monitor collapses/restores the tab bar on scroll direction
+        // (v4). On first entry the tab bar starts visible; on
+        // re-applications (app foreground, window visible) the tab
+        // bar state the monitor set is preserved — don't force it
+        // back to visible and undo a collapse the user earned.
+        if ([previousStyle isEqualToString:kStyleScrollCollapse]) {
+            [self restoreStockBarPreservingTabBar];
+        } else {
+            [self restoreStockBar];
+        }
+        [self startScrollMonitor];
     } else {
-        // original + scrollCollapse (v2): restore the stock bottom bar.
-        // scrollCollapse is a second batch; until then it behaves like
-        // original (do nothing) rather than crashing.
+        // original: stock bar, tab bar always visible.
+        [self stopScrollMonitor];
         [self restoreStockBar];
     }
 }
 
-#pragma mark - Stock bar restore (original / scrollCollapse v2)
+#pragma mark - Stock bar restore (original / scrollCollapse)
 
 - (void)restoreStockBar {
+    [self restoreStockBarShowTabBar:YES];
+}
+
+- (void)restoreStockBarPreservingTabBar {
+    [self restoreStockBarShowTabBar:NO];
+}
+
+- (void)restoreStockBarShowTabBar:(BOOL)showTabBar {
     UITabBarController *tabs = self.tabBarController;
     if (!tabs) return;
 
     // Show the native tab bar again (no-op where the API is absent).
-    CodaSetTabBarHidden(tabs, NO);
+    // Skipped when re-applying scrollCollapse: the scroll monitor
+    // owns the tab bar's visibility there.
+    if (showTabBar) CodaSetTabBarHidden(tabs, NO);
     // Move the accessory back on-screen.
     if (self.accessoryView) {
         self.accessoryView.transform = CGAffineTransformIdentity;
@@ -749,6 +896,115 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     self.barHost = nil;
     self.barRow = nil;
     [self stopNowPlayingTimer];
+}
+
+#pragma mark - Scroll-collapse monitor (v4)
+
+- (void)startScrollMonitor {
+    if (self.scrollMonitorTimer) return;
+    __weak typeof(self) weakSelf = self;
+    self.scrollMonitorTimer = [NSTimer scheduledTimerWithTimeInterval:0.1
+                                                              repeats:YES
+                                                                block:^(NSTimer *timer) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) { [timer invalidate]; return; }
+        [strongSelf pollScrollCollapse];
+    }];
+}
+
+- (void)stopScrollMonitor {
+    [self.scrollMonitorTimer invalidate];
+    self.scrollMonitorTimer = nil;
+    self.scrollObservedView = nil;
+    self.scrollDownAccum = 0;
+    self.scrollUpAccum = 0;
+}
+
+/// The main content scroller in the selected tab: the largest visible,
+/// vertically scrollable UIScrollView. SwiftUI Lists are UICollectionViews
+/// (a UIScrollView subclass), so this finds them; horizontal carousels
+/// are not vertically scrollable, so they are excluded.
+- (UIScrollView *)findMainScrollView {
+    UIViewController *vc = self.tabBarController.selectedViewController;
+    UIView *root = vc.view ?: self.tabBarController.view;
+    if (!root) return nil;
+    UIScrollView *best = nil;
+    CGFloat bestArea = 0;
+    [self findBestScrollViewInView:root best:&best bestArea:&bestArea];
+    return best;
+}
+
+- (void)findBestScrollViewInView:(UIView *)view
+                            best:(UIScrollView **)best
+                        bestArea:(CGFloat *)bestArea {
+    if (!view || view.hidden || view.alpha < 0.01 || !view.window) return;
+    if ([view isKindOfClass:[UIScrollView class]]) {
+        UIScrollView *sv = (UIScrollView *)view;
+        if (sv.contentSize.height > sv.bounds.size.height + 1.0) {
+            CGFloat area = sv.bounds.size.width * sv.bounds.size.height;
+            if (area > *bestArea) {
+                *bestArea = area;
+                *best = sv;
+            }
+        }
+    }
+    for (UIView *sub in view.subviews) {
+        [self findBestScrollViewInView:sub best:best bestArea:bestArea];
+    }
+}
+
+/// Scroll-direction monitor for the scrollCollapse style, mirroring
+/// the fork's BottomChromeScrollObserver thresholds: hide the tab bar
+/// after ~24pt of sustained downward scrolling, show it again after
+/// ~8pt of upward scrolling or when back at the top. Only the tab bar
+/// collapses; the mini-player accessory stays visible (the fork keeps
+/// it tappable). Polling (0.1s) instead of KVO: a dylib cannot safely
+/// own a KVO observer on an app scroll view (a deallocated observed
+/// view would crash), and hide/show is a discrete state change that
+/// does not need sub-frame precision.
+- (void)pollScrollCollapse {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self pollScrollCollapse]; });
+        return;
+    }
+    if (!self.enabled) return;
+    if (![self.currentStyle isEqualToString:kStyleScrollCollapse]) return;
+    UITabBarController *tabs = self.tabBarController;
+    if (!tabs) return;
+    UIScrollView *sv = [self findMainScrollView];
+    if (!sv) return;
+    if (sv != self.scrollObservedView) {
+        // New scroll view (tab switch / navigation): reset, so a stale
+        // offset from another view cannot fake a huge delta.
+        self.scrollObservedView = sv;
+        self.scrollLastY = sv.contentOffset.y;
+        self.scrollDownAccum = 0;
+        self.scrollUpAccum = 0;
+        return;
+    }
+    CGFloat y = sv.contentOffset.y;
+    CGFloat delta = y - self.scrollLastY;
+    self.scrollLastY = y;
+    if (y <= 0) {
+        // Back at the top: show the tab bar.
+        self.scrollDownAccum = 0;
+        self.scrollUpAccum = 0;
+        if (CodaIsTabBarHidden(tabs)) CodaSetTabBarHidden(tabs, NO);
+        return;
+    }
+    if (delta > 0) {
+        self.scrollDownAccum += delta;
+        self.scrollUpAccum = 0;
+        if (self.scrollDownAccum > 24.0 && !CodaIsTabBarHidden(tabs)) {
+            CodaSetTabBarHidden(tabs, YES);
+        }
+    } else if (delta < 0) {
+        self.scrollUpAccum += -delta;
+        self.scrollDownAccum = 0;
+        if (self.scrollUpAccum > 8.0 && CodaIsTabBarHidden(tabs)) {
+            CodaSetTabBarHidden(tabs, NO);
+        }
+    }
 }
 
 #pragma mark - Safari style
@@ -878,14 +1134,16 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         host.barRow = row;
 
         // Left: round 推荐 button. Middle: player capsule. Right: round 音乐库.
-        UIView *home = [self circleButtonWithImageName:@"house"
-                                         fallbackName:nil
-                                               action:@selector(homeButtonTapped:)];
+        // Icons come from the running app's own tab bar (v4: Coda's
+        // original icons); the SF Symbol names are only a fallback.
+        UIView *home = [self circleButtonWithImage:[self tabBarItemImageAtIndex:0]
+                                      fallbackName:@"house"
+                                            action:@selector(homeButtonTapped:)];
         self.homeButton = (UIButton *)[home viewWithTag:1001];
         UIView *middle = [self buildMiddleCapsule];
-        UIView *library = [self circleButtonWithImageName:@"coda.library.stack"
-                                            fallbackName:@"square.stack"
-                                                  action:@selector(libraryButtonTapped:)];
+        UIView *library = [self circleButtonWithImage:[self tabBarItemImageAtIndex:2]
+                                         fallbackName:@"square.stack"
+                                               action:@selector(libraryButtonTapped:)];
         self.libraryButton = (UIButton *)[library viewWithTag:1001];
 
         [row addSubview:home];
@@ -931,17 +1189,32 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     [self refreshBarVisibility];
 }
 
+/// The real tab-bar item image for a tab (index 0 = 推荐, 2 = 音乐库),
+/// read from the running app's own UITabBar — this is Coda's original
+/// icon. The 音乐库 glyph is a custom-drawn icon (the fork's
+/// NavigationSymbol.library = "coda.library.stack", drawn by
+/// LibraryStackIcon), NOT an SF Symbol, so systemImageNamed: can never
+/// return it; guessing "square.stack" is visibly wrong. Reading the
+/// tab bar's own image makes the icons Coda's originals by construction.
+- (UIImage *)tabBarItemImageAtIndex:(NSInteger)index {
+    UITabBarController *tabs = self.tabBarController;
+    NSArray<UITabBarItem *> *items = tabs.tabBar.items;
+    if (!items || index < 0 || index >= (NSInteger)items.count) return nil;
+    return items[(NSUInteger)index].image;
+}
+
 /// A round glass button (49pt, icon only, no label), like Apple Music's
-/// collapsed bar. Tries the app's own symbol first, then the fallback.
-- (UIView *)circleButtonWithImageName:(NSString *)imageName
-                        fallbackName:(NSString *)fallbackName
-                              action:(SEL)action {
+/// collapsed bar. `image` is the app's own tab-bar item image when
+/// available (v4, see tabBarItemImageAtIndex:); the SF Symbol fallback
+/// is only used when the tab bar has no image yet.
+- (UIView *)circleButtonWithImage:(UIImage *)image
+                     fallbackName:(NSString *)fallbackName
+                           action:(SEL)action {
     UIView *container = [[UIView alloc] init];
     container.translatesAutoresizingMaskIntoConstraints = NO;
 
     UIVisualEffectView *glass =
-        [[UIVisualEffectView alloc] initWithEffect:
-            [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
+        [[UIVisualEffectView alloc] initWithEffect:CodaGlassEffect()];
     glass.translatesAutoresizingMaskIntoConstraints = NO;
     glass.layer.cornerRadius = kSideButtonDiameter / 2.0;
     glass.layer.masksToBounds = YES;
@@ -959,13 +1232,18 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
     button.tag = 1001;
     button.translatesAutoresizingMaskIntoConstraints = NO;
-    UIImage *image = [UIImage systemImageNamed:imageName];
-    if (!image && fallbackName) image = [UIImage systemImageNamed:fallbackName];
-    UIImageSymbolConfiguration *config =
-        [UIImageSymbolConfiguration configurationWithPointSize:kSideButtonIconSize
-                                                        weight:UIImageSymbolWeightSemibold];
-    [button setImage:[image imageByApplyingSymbolConfiguration:config]
-            forState:UIControlStateNormal];
+    if (image) {
+        // The tab-bar image is already the right artwork (and size);
+        // do NOT apply an SF Symbol configuration to it.
+        [button setImage:image forState:UIControlStateNormal];
+    } else {
+        UIImage *fallback = fallbackName ? [UIImage systemImageNamed:fallbackName] : nil;
+        UIImageSymbolConfiguration *config =
+            [UIImageSymbolConfiguration configurationWithPointSize:kSideButtonIconSize
+                                                            weight:UIImageSymbolWeightSemibold];
+        [button setImage:[fallback imageByApplyingSymbolConfiguration:config]
+                forState:UIControlStateNormal];
+    }
     button.tintColor = [UIColor secondaryLabelColor];
     [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
     [container addSubview:button];
@@ -982,8 +1260,7 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 /// + play/pause. Gestures: pan (swipe up / left / right / tap).
 - (UIView *)buildMiddleCapsule {
     UIVisualEffectView *capsule =
-        [[UIVisualEffectView alloc] initWithEffect:
-            [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
+        [[UIVisualEffectView alloc] initWithEffect:CodaGlassEffect()];
     capsule.translatesAutoresizingMaskIntoConstraints = NO;
     capsule.layer.cornerRadius = kBarHeight / 2.0;
     capsule.layer.masksToBounds = YES;
@@ -1167,55 +1444,67 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     return vc;
 }
 
-#pragma mark - Settings-page nav-bar entry (v3)
+#pragma mark - Settings-page entry (v3 nav-bar button, v4 detection + fallback)
 
-/// The topmost visible view controller: follow presented view
-/// controllers, then the selected/top child of tab/nav controllers.
-- (UIViewController *)topVisibleViewController {
+/// Find the app's Settings page by recursively searching the view
+/// controller hierarchy (presented + children). v3 only followed
+/// presented/nav/tab, so it never reached the Settings page: the
+/// Settings sheet's root is a UIHostingController wrapping a
+/// NavigationStack, and the real Settings view lives in an INNER
+/// UIHostingController inside that NavigationStack's own
+/// UINavigationController (a CHILD of the sheet root), which the old
+/// walker never descended into — so the button was never added at all.
+/// v4 descends into children too, and accepts several signals.
+- (UIViewController *)findSettingsViewController {
     UIWindow *window = [self keyWindow];
-    UIViewController *vc = window.rootViewController;
-    while (vc) {
-        if (vc.presentedViewController) {
-            vc = vc.presentedViewController;
-            continue;
-        }
-        if ([vc isKindOfClass:[UINavigationController class]]) {
-            vc = ((UINavigationController *)vc).topViewController;
-            continue;
-        }
-        if ([vc isKindOfClass:[UITabBarController class]]) {
-            vc = ((UITabBarController *)vc).selectedViewController;
-            continue;
-        }
-        break;
-    }
-    return vc;
+    if (!window.rootViewController) return nil;
+    return [self findSettingsViewControllerIn:window.rootViewController depth:0];
 }
 
-/// Is this the app's Settings page? On iPhone it is a sheet holding a
-/// NavigationStack whose root is a UIHostingController wrapping
-/// SettingsView, with navigation title "设置" (see the fork's
-/// LibraryView / MainWindow). Title is the primary signal; the
-/// hosting-controller class (or being inside a nav stack) confirms it.
+- (UIViewController *)findSettingsViewControllerIn:(UIViewController *)vc depth:(NSInteger)depth {
+    if (!vc || depth > 10) return nil;
+    if ([self isSettingsPageViewController:vc]) return vc;
+    if (vc.presentedViewController) {
+        UIViewController *found = [self findSettingsViewControllerIn:vc.presentedViewController depth:depth + 1];
+        if (found) return found;
+    }
+    for (UIViewController *child in vc.childViewControllers) {
+        UIViewController *found = [self findSettingsViewControllerIn:child depth:depth + 1];
+        if (found) return found;
+    }
+    return nil;
+}
+
+/// Is this the app's Settings page? Accept any of several signals —
+/// v3 required an exact navigationItem.title == "设置" AND a
+/// HostingController class, which was too strict (the sheet root's
+/// navigationItem.title is nil, so it never matched). A title
+/// containing "设置" is enough; the three tabs are 推荐/探索/音乐库,
+/// so nothing else in the app matches.
 - (BOOL)isSettingsPageViewController:(UIViewController *)vc {
     if (!vc) return NO;
-    NSString *title = vc.navigationItem.title;
-    if (![title isEqualToString:@"设置"]) return NO;
-    NSString *cls = NSStringFromClass([vc class]);
-    if ([cls containsString:@"HostingController"]) return YES;
-    if (vc.navigationController) return YES;
+    NSString *navTitle = vc.navigationItem.title;
+    if (navTitle && [navTitle containsString:@"设置"]) return YES;
+    NSString *title = vc.title;
+    if (title && [title containsString:@"设置"]) return YES;
+    NSString *barTitle = vc.navigationController.navigationBar.topItem.title;
+    if (barTitle && [barTitle containsString:@"设置"]) return YES;
     return NO;
 }
 
-/// Poll (1s) for the Settings page and make sure its navigation bar
-/// carries the "底栏样式" entry button. A dylib cannot insert a row
-/// into the app's SwiftUI settings list, so the nav-bar button is the
-/// closest "inside Coda's Settings" entry point. The button is added
-/// to the left side (the right side already holds the sheet's "完成"
-/// button); existing items are never clobbered, and if SwiftUI resets
-/// the nav item on a re-render the next poll re-adds it. Runs in any
-/// bar style, so the user can switch styles from Settings even when
-/// the bar is currently in the original style.
+/// Poll (1s) for the Settings page and make sure it carries a "底栏样式"
+/// entry. A dylib cannot insert a row into the app's SwiftUI settings
+/// list, so the nav-bar button is the closest "inside Coda's Settings"
+/// entry point. The button is added to the left side (the right side
+/// already holds the sheet's "完成" button); existing items are never
+/// clobbered, and if SwiftUI resets the nav item on a re-render the
+/// next poll re-adds it. Runs in any bar style, so the user can switch
+/// styles from Settings even when the bar is currently in the original
+/// style — this is the main way back after switching to original.
+/// Fallback (v4): if the nav-bar button cannot be added or is not
+/// rendered in the nav bar after a 2s grace period, a floating
+/// "底栏样式" pill is shown at the bottom of the Settings page, so
+/// the user always has a visible entry. It never fails silently.
 - (void)startSettingsEntryTimer {
     if (self.settingsEntryTimer) return;
     __weak typeof(self) weakSelf = self;
@@ -1234,22 +1523,132 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         return;
     }
     if (!self.enabled) return;
-    UIViewController *top = [self topVisibleViewController];
-    if (![self isSettingsPageViewController:top]) return;
 
-    UINavigationItem *navItem = top.navigationItem;
-    for (UIBarButtonItem *item in navItem.leftBarButtonItems) {
-        if ([item.title isEqualToString:@"底栏样式"]) return; // already there
+    UIViewController *settingsVC = [self findSettingsViewController];
+    if (!settingsVC) {
+        // Settings closed: reset tracking and hide the fallback pill.
+        self.navBarButtonFirstAddedDate = nil;
+        [self hideFloatingSettingsEntry];
+        return;
     }
-    UIBarButtonItem *entry =
-        [[UIBarButtonItem alloc] initWithTitle:@"底栏样式"
-                                         style:UIBarButtonItemStylePlain
-                                        target:self
-                                        action:@selector(settingsEntryButtonTapped:)];
-    NSMutableArray<UIBarButtonItem *> *left =
-        [navItem.leftBarButtonItems mutableCopy] ?: [NSMutableArray array];
-    [left addObject:entry];
-    navItem.leftBarButtonItems = left;
+
+    // Primary: nav-bar button on the Settings page.
+    UINavigationItem *navItem = settingsVC.navigationItem;
+    BOOL hasButton = NO;
+    for (UIBarButtonItem *item in navItem.leftBarButtonItems) {
+        if ([item.title isEqualToString:@"底栏样式"]) { hasButton = YES; break; }
+    }
+    if (!hasButton) {
+        UIBarButtonItem *entry =
+            [[UIBarButtonItem alloc] initWithTitle:@"底栏样式"
+                                             style:UIBarButtonItemStylePlain
+                                            target:self
+                                            action:@selector(settingsEntryButtonTapped:)];
+        NSMutableArray<UIBarButtonItem *> *left =
+            [navItem.leftBarButtonItems mutableCopy] ?: [NSMutableArray array];
+        [left addObject:entry];
+        navItem.leftBarButtonItems = left;
+    }
+    if (!self.navBarButtonFirstAddedDate) {
+        self.navBarButtonFirstAddedDate = [NSDate date];
+    }
+
+    // Fallback: is the button actually rendered in the nav bar?
+    // Being in the navItem is not proof — SwiftUI may strip a
+    // manually-added item. If it is not rendered after a 2s grace
+    // period, show the floating pill at the bottom of the page.
+    if ([self navBarSettingsButtonIsRenderedForVC:settingsVC]) {
+        [self hideFloatingSettingsEntry];
+    } else {
+        NSTimeInterval sinceAdded =
+            [[NSDate date] timeIntervalSinceDate:self.navBarButtonFirstAddedDate];
+        if (sinceAdded > 2.0) {
+            [self showFloatingSettingsEntry];
+        } else {
+            [self hideFloatingSettingsEntry];
+        }
+    }
+}
+
+/// Is the nav-bar "底栏样式" button actually rendered? Search the
+/// navigation bar's subviews for the title text.
+- (BOOL)navBarSettingsButtonIsRenderedForVC:(UIViewController *)vc {
+    UINavigationBar *bar = vc.navigationController.navigationBar;
+    if (!bar) return NO;
+    return [self viewHierarchyContainsText:@"底栏样式" inView:bar];
+}
+
+- (BOOL)viewHierarchyContainsText:(NSString *)text inView:(UIView *)view {
+    if (!view || text.length == 0) return NO;
+    if ([view isKindOfClass:[UILabel class]]) {
+        NSString *t = ((UILabel *)view).text;
+        if (t && [t containsString:text]) return YES;
+    }
+    if ([view isKindOfClass:[UIButton class]]) {
+        NSString *t = [((UIButton *)view) titleForState:UIControlStateNormal];
+        if (t && [t containsString:text]) return YES;
+    }
+    NSString *ax = view.accessibilityLabel;
+    if (ax && [ax containsString:text]) return YES;
+    for (UIView *sub in view.subviews) {
+        if ([self viewHierarchyContainsText:text inView:sub]) return YES;
+    }
+    return NO;
+}
+
+/// Floating "底栏样式" pill at the bottom of the Settings page.
+/// Shown only while the Settings page is open and the nav-bar button
+/// is not rendered. Tapping it opens the same style picker.
+- (void)showFloatingSettingsEntry {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self showFloatingSettingsEntry]; });
+        return;
+    }
+    UIWindow *window = [self keyWindow];
+    if (!window) return;
+    if (!self.floatingSettingsEntry) {
+        UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+        button.translatesAutoresizingMaskIntoConstraints = NO;
+        button.backgroundColor = [UIColor systemBackgroundColor];
+        button.layer.cornerRadius = 22;
+        button.layer.borderWidth = 0.5;
+        button.layer.borderColor = [UIColor separatorColor].CGColor;
+        button.layer.shadowColor = [UIColor blackColor].CGColor;
+        button.layer.shadowOpacity = 0.15;
+        button.layer.shadowRadius = 8;
+        button.layer.shadowOffset = CGSizeMake(0, 2);
+        [button setTitle:@"底栏样式" forState:UIControlStateNormal];
+        button.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+        [button setImage:[UIImage systemImageNamed:@"gearshape"] forState:UIControlStateNormal];
+        button.tintColor = [UIColor labelColor];
+        [button addTarget:self action:@selector(floatingSettingsEntryTapped:) forControlEvents:UIControlEventTouchUpInside];
+        self.floatingSettingsEntry = button;
+    }
+    UIButton *entry = self.floatingSettingsEntry;
+    if (entry.superview != window) {
+        [entry removeFromSuperview]; // also deactivates its old constraints
+        [window addSubview:entry];
+        [NSLayoutConstraint activateConstraints:@[
+            [entry.centerXAnchor constraintEqualToAnchor:window.centerXAnchor],
+            [entry.bottomAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.bottomAnchor constant:-12],
+            [entry.heightAnchor constraintEqualToConstant:44],
+            [entry.widthAnchor constraintEqualToConstant:150],
+        ]];
+    }
+    [window bringSubviewToFront:entry];
+    entry.hidden = NO;
+}
+
+- (void)hideFloatingSettingsEntry {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self hideFloatingSettingsEntry]; });
+        return;
+    }
+    self.floatingSettingsEntry.hidden = YES;
+}
+
+- (void)floatingSettingsEntryTapped:(id)sender {
+    [self presentStylePickerFromView:self.floatingSettingsEntry];
 }
 
 - (void)settingsEntryButtonTapped:(UIBarButtonItem *)sender {
@@ -1578,6 +1977,17 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         (selected == 0) ? accent : [UIColor secondaryLabelColor];
     self.libraryButton.tintColor =
         (selected == 2) ? accent : [UIColor secondaryLabelColor];
+    // Icons: keep them in sync with the app's own tab bar (v4). The
+    // tab-bar items may not have existed when the row was first built,
+    // so re-read them here; only swap when the image actually changed.
+    UIImage *homeImage = [self tabBarItemImageAtIndex:0];
+    if (homeImage && self.homeButton.currentImage != homeImage) {
+        [self.homeButton setImage:homeImage forState:UIControlStateNormal];
+    }
+    UIImage *libraryImage = [self tabBarItemImageAtIndex:2];
+    if (libraryImage && self.libraryButton.currentImage != libraryImage) {
+        [self.libraryButton setImage:libraryImage forState:UIControlStateNormal];
+    }
 }
 
 - (UIColor *)accentColor {
