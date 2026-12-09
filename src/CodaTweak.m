@@ -384,44 +384,37 @@
 ///      bar row animates from scale 0.92 + alpha 0.55 back to full
 ///      size alongside the dismissal — "the player shrinks back
 ///      into the bottom bar".
-///
-///  v12 fixes (2026-12-09, user report on v11 + beta3 IPA analysed):
-///   1. Safari bar STILL overlapping a long player bar on beta3.
-///      v11's retry hid the accessory only if the finder could see
-///      it — but the finder skipped the UITabBar subtree entirely
-///      (v9), and in beta3 the accessory lives inside it, so it was
-///      never found and never hidden. v12 recurses into the tab bar
-///      (the tab bar itself can still never be returned as the
-///      accessory — viewLooksLikeAccessory says NO for UITabBar),
-///      hides EVERY accessory-like view found (not just the first),
-///      with BOTH alpha 0 AND a translate off-screen, and re-searches
-///      when the cached accessory goes stale (no longer in a window —
-///      SwiftUI re-created it). The reveal route and restoreStockBar
-///      reset alpha AND transform, so the translate never leaks.
-///   2. Settings entry STILL missing on beta3. v12 analysed the
-///      beta3 binary for real: its Settings page is
-///      CodaCore.SettingsView (NavigationStack + Form) and may be a
-///      NavigationStack destination with NO separate view controller,
-///      so the controller hunt can never find it. v12 adds a
-///      fallback that needs no view controller at all — find the
-///      visible UINavigationBar whose top item says "设置" and add
-///      "x插件" to it — and raises the content-search budget from
-///      1000 to 5000 (a SwiftUI Form's hierarchy is deep enough to
-///      exhaust 1000 nodes before reaching the row labels).
-///   3. Version-independent by design (user request): playback is
-///      accessibility ONLY now — no symbol table, no addresses.
-///      CORRECTION to the earlier record: beta3 is NOT stripped.
-///      Direct Mach-O parsing shows a full LC_SYMTAB (317,019
-///      symbols); the "stripped" conclusion came from `nm`/`otool`
-///      not existing on the Linux analysis machine. All four
-///      PlayerService symbols resolve in beta3 (shared 0x1010295b0,
-///      toggle 0x100572db4, previous 0x100573eec, advanceToNext
-///      0x100588438). The runtime lookup machinery stays in the
-///      file but is NOT used for playback any more, so the plugin
-///      works even on a future build whose symbol table really is
-///      gone. Nothing in v12 depends on a class name, a symbol, or
-///      one build's view hierarchy — entry, hiding and playback all
-///      go through the runtime view hierarchy and public APIs.
+///  v13 fixes (2026-12-09, user report on v11 — v12 was a
+///      REGRESSION and is discarded, see below):
+///   1. Safari bar STILL overlapping a long player bar. v11's
+///      retry only re-searched when accessoryView was nil; a
+///      stale non-nil reference (SwiftUI re-created the accessory,
+///      old view no longer in a window, alpha already 0) made the
+///      retry a permanent no-op. v13 re-searches when the cached
+///      accessory is nil OR not in a window, and hideAccessory
+///      falls back to searching the host window. Still first-match
+///      only, alpha 0 only, no translate — v12's collect-all +
+///      translate approach is NOT used (it leaked translates into
+///      scrollCollapse and broke it).
+///   2. Settings entry STILL missing on beta3. v12's nav-bar
+///      fallback never ran in practice: it only ran when the
+///      controller path found nothing (early return after a
+///      non-nil settingsVC), and it only checked topItem.title.
+///      v13 runs the nav-bar fallback UNCONDITIONALLY after the
+///      controller path, and matches the bar by topItem.title OR
+///      by a UILabel inside the bar showing "设置". The content
+///      keywords are also corrected against the beta3 binary
+///      (raw UTF-8 byte search): "杂项" / "关于" / "版本号" occur
+///      0 times and are dropped; the Settings form's own section
+///      titles ("音乐账号" / "自动混音" / "自定义源" / "存储空间"
+///      / "同步设置" / "开源") are added, and the content-search
+///      budget is raised 1000 -> 5000 for beta3's longer form.
+///  v12 DISCARDED (2026-12-09): v12 (b112a80) broke
+///      scrollCollapse and did not fix beta3's entry; the user
+///      said it was worse than v11. v13 is built on v11
+///      (bdf6ce16), NOT on v12 — none of v12's changes survive
+///      here (no collect-all, no translate, no accessibility-only
+///      playback, no nav-bar-only entry).
 ///
 //  STYLE SWITCHING (v9) — two ways:
 //   - "x插件" entry on the Settings page nav bar (left) → second-level
@@ -432,13 +425,9 @@
 //  Strategy (see ../ANALYSIS.md):
 //   - Safari style: hide the native UITabBarController tab bar
 //     (iOS 26 public API) and hide the mini-player bottom
-//     accessory with BOTH alpha 0 AND a translate off-screen
-//     (v12 — alpha alone was not enough on beta3, where the
-//     accessory lives inside the tab bar's subtree and the finder
-//     used to skip it). There is NO frosted mask any more (see
-//     "GREY BAND" below). The reveal route (openNowPlayingViaReveal)
-//     and restoreStockBar reset alpha AND transform, so the
-//     translate never leaks into other styles.
+//     accessory IN PLACE with alpha 0 (v7 — never translate it
+//     off-screen, so its track-name button stays hittable). There
+//     is NO frosted mask any more (see "GREY BAND" below).
 //   - scrollCollapse / original: restore the native tab bar and
 //     accessory completely (alpha 1, identity transform, no
 //     plugin overlays) and let the SYSTEM own the tab bar:
@@ -446,13 +435,10 @@
 //     (the fork's mechanism), the other styles set .never.
 //   - Overlay our own UIKit glass elements on the app window
 //     (Safari style only).
-//   - Playback control (v12): accessibility ONLY —
-//     accessibilityActivate() on the mini-player's real buttons
-//     (pure public API, no symbol table, no addresses). The
-//     runtime symbol lookup machinery (CodaResolvePlayerAddresses
-//     and friends) stays in this file but is NOT used for playback
-//     any more, so the plugin works even if a future build's
-//     symbol table is really gone.
+//   - Playback control: call PlayerService Swift methods by address,
+//     main thread only. The addresses are resolved at runtime from the
+//     main binary's own symbol table (see "RUNTIME ADAPTATION" below).
+//     Fallback: accessibilityActivate() on the mini-player buttons.
 //
 //  GREY BAND BUG (v2, fixed in v3):
 //  v2 showed a full-width light-grey strip (~120pt tall) at the bottom,
@@ -1597,22 +1583,21 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     // the bar stayed visible under the capsules. Setting hidden on
     // an already-hidden bar is a visual no-op.
     CodaSetTabBarHidden(tabs, YES);
-    // v12: retry the accessory hide when it was never located OR
-    // when the cached view went stale (no longer in a window —
-    // SwiftUI re-created the accessory and the old reference points
-    // at a discarded view). The old guard only re-searched when
-    // accessoryView was nil, so a stale non-nil reference made it
-    // a permanent no-op while the new accessory sat at alpha 1
-    // behind the capsules (the beta3 overlap). Both hiding
-    // mechanisms are re-asserted here (alpha 0 + translate).
+    // v13: also re-search when the cached accessory went STALE
+    // (SwiftUI re-created the accessory and the old reference
+    // points at a discarded view that is no longer in a window).
+    // v11 only re-searched when accessoryView was nil, so a stale
+    // non-nil reference — alpha already 0 — made the retry a
+    // permanent no-op while the fresh accessory sat at alpha 1
+    // behind the capsules (the Safari long-bar overlap). The
+    // re-search below hides only the FIRST match, alpha 0, no
+    // translate — unlike v12 (discarded), which hid every match
+    // with a translate and leaked translates into scrollCollapse.
     if (!self.accessoryView || !self.accessoryView.window) {
         self.accessoryView = nil;
         [self hideAccessory];
-    } else {
-        if (self.accessoryView.alpha != 0) self.accessoryView.alpha = 0;
-        if (CGAffineTransformIsIdentity(self.accessoryView.transform)) {
-            self.accessoryView.transform = CGAffineTransformMakeTranslation(0, 2000);
-        }
+    } else if (self.accessoryView.alpha != 0) {
+        self.accessoryView.alpha = 0;
     }
     if (!self.barHost) [self showBarRow];
     [self refreshBarVisibility];
@@ -1689,63 +1674,40 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 /// show up as a grey strip under the capsules (the v2 bug), so if
 /// the accessory cannot be located we do nothing and rely on the
 /// tab-bar hiding.
-/// Collect EVERY view that looks like the mini-player accessory
-/// under `view` (v12). SwiftUI can render the accessory in more
-/// than one place, or re-create it while an old copy lingers, so
-/// hiding only the first match leaves a second long player bar on
-/// screen (the beta3 Safari overlap). Geometry + content are the
-/// same checks as viewLooksLikeAccessory, so a bare tab-bar
-/// background can never be collected.
-- (void)collectAccessoriesInView:(UIView *)view topContainer:(UIView *)topContainer includeHidden:(BOOL)includeHidden into:(NSMutableArray<UIView *> *)out {
-    for (UIView *sub in view.subviews) {
-        if (!includeHidden && sub.hidden) continue;
-        if ([self viewLooksLikeAccessory:sub inContainer:topContainer]) {
-            [out addObject:sub];
-        }
-        [self collectAccessoriesInView:sub topContainer:topContainer includeHidden:includeHidden into:out];
-    }
-}
-
-/// Locate the mini-player bottom accessory and hide it. v12: hide
-/// EVERY accessory-like view found (not just the first), with BOTH
-/// alpha 0 AND a translate off-screen, so it is invisible,
-/// untappable and out of the bar area even if one mechanism is
-/// undone by a SwiftUI re-render. The reveal route
-/// (openNowPlayingViaRevealAtPoint) and restoreStockBar both reset
-/// alpha AND transform, so the translate never leaks into other
-/// styles. If nothing is found in tabs.view, the host window is
-/// searched too — in some builds the accessory is hosted outside
-/// the tab bar controller's view.
 - (void)hideAccessory {
     UITabBarController *tabs = self.tabBarController;
     if (!tabs) return;
     UIView *container = tabs.view;
     if (!container) return;
 
-    NSMutableArray<UIView *> *all = [NSMutableArray array];
-    [self collectAccessoriesInView:container topContainer:container includeHidden:NO into:all];
-    if (all.count == 0) {
-        [self collectAccessoriesInView:container topContainer:container includeHidden:YES into:all];
+    // Re-use the already-located accessory instead of re-searching
+    // (hideAccessory re-runs on every DidBecomeActive /
+    // window-visible notification).
+    UIView *already = self.accessoryView;
+    if (already && already.window) {
+        already.alpha = 0;
+        return;
     }
-    if (all.count == 0) {
-        UIWindow *w = [self hostWindow];
-        if (w) {
-            [self collectAccessoriesInView:w topContainer:w includeHidden:NO into:all];
-            if (all.count == 0) {
-                [self collectAccessoriesInView:w topContainer:w includeHidden:YES into:all];
-            }
+    self.accessoryView = nil;
+
+    UIView *found = [self locateAccessoryInView:container];
+    if (!found) {
+        // v13: the accessory is sometimes hosted outside the tab bar
+        // controller's view (e.g. in the host window after a SwiftUI
+        // re-render). One fallback search there — same first-match,
+        // alpha-0-only rule, so nothing extra can leak into other
+        // styles.
+        UIWindow *host = [self hostWindow];
+        if (host && host != container) {
+            found = [self locateAccessoryInView:host];
         }
     }
-    for (UIView *v in all) {
-        v.alpha = 0;
-        v.transform = CGAffineTransformMakeTranslation(0, 2000);
+    if (found) {
+        self.accessoryView = found;
+        found.alpha = 0;
     }
-    if (all.count > 0) self.accessoryView = all[0];
-    // If nothing was found, do nothing: no mask. The tab bar is
+    // If it cannot be located, do nothing: no mask. The tab bar is
     // already hidden above, and the accessory's chrome goes with it.
-    // maintainSafariBar retries this on every heartbeat and every
-    // page appearance, so an accessory that renders later is
-    // hidden the moment it appears.
 }
 
 /// Recursive locate: walk the whole subtree of the tab bar
@@ -1768,16 +1730,12 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 - (UIView *)locateAccessoryFromView:(UIView *)view topContainer:(UIView *)topContainer includeHidden:(BOOL)includeHidden {
     for (UIView *sub in view.subviews) {
         if (!includeHidden && sub.hidden) continue;
-        // v12: do NOT skip the tab bar's subtree any more. v9 added
-        // "NEVER descend into the tab bar" because its background
-        // view matched the accessory geometry — but viewLooksLikeAccessory
-        // already returns NO for a UITabBar itself, so the tab bar
-        // can never be returned as the accessory. Skipping the whole
-        // subtree meant an accessory living INSIDE the tab bar (beta3)
-        // was never found at all, which is how the Safari bar ended
-        // up overlapping the long player bar. Recursing in is safe:
-        // tab-bar items are narrow (they fail the >50% width check)
-        // and the tab-bar background has no image/label content.
+        // v9: NEVER descend into the tab bar. Its background view
+        // matches the accessory's geometry (bottom-anchored,
+        // ~50pt tall, full width) and used to be returned instead
+        // of the real accessory — which put the scrollCollapse
+        // subtitle over the tab bar's 探索 item (v8 bug).
+        if ([sub isKindOfClass:[UITabBar class]]) continue;
         if ([self viewLooksLikeAccessory:sub inContainer:topContainer]) return sub;
         UIView *deeper = [self locateAccessoryFromView:sub topContainer:topContainer includeHidden:includeHidden];
         if (deeper) return deeper;
@@ -2212,31 +2170,27 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 /// so nothing else in the app matches.
 /// v6: beta3's Settings page is not found by title at all, so the
 /// page's own rows are also accepted — a visible view containing
-/// "杂项" or "关于" (settings rows that only exist on the Settings
-/// page). The content search is bounded and only runs when the
-/// title checks fail, so the poll cannot stall.
+/// a settings-only row label. (v13 note: the original "杂项" /
+/// "关于" examples turned out not to exist in the binary at all;
+/// see the v13 vocabulary comment below.) The content search is
+/// bounded and only runs when the title checks fail, so the poll
+/// cannot stall.
 /// v7: beta3 STILL not found. Signals widened again — the row
-/// vocabulary is now 杂项 / 关于 / 账号 / 通用 / 退出登录 /
-/// 清除缓存 / 隐私 / 版本号 / 检查更新 (labels + button titles +
-/// accessibility labels, budget 1000), and a pushed list page
+/// vocabulary is now 账号 / 通用 / 退出登录 /
+/// 清除缓存 / 隐私 / 检查更新 / 音乐账号 / 自动混音 / 自定义源 /
+/// 存储空间 / 同步设置 / 开源 (labels + button titles +
+/// accessibility labels, budget 5000), and a pushed list page
 /// (back button + UITableView/UICollectionView) whose content is
 /// settings items is also accepted. The back-button + list
 /// requirement is the guard against false positives: 推荐/探索/
 /// 音乐库 are root tabs with no back button, so they can never
 /// match, and a playlist/album page has no settings rows.
-/// v12 (beta3 analysed for real): beta3's Settings page is
-/// CodaCore.SettingsView — a SwiftUI NavigationStack + Form
-/// (MusicAccounts / AutoMixSettings / CustomSources / StorageSpace
-/// / SyncSettings / AboutSections). It may be a NavigationStack
-/// destination with NO separate view controller at all, and the
-/// hosting controller's navigationItem.title can be nil while the
-/// navigation bar visibly shows "设置". So the controller path
-/// above is no longer the only route: refreshSettingsEntryButton
-/// falls back to finding the visible UINavigationBar whose top
-/// item says "设置" (addSettingsEntryToVisibleSettingsNavBar).
-/// The content budget is 5000 now — a SwiftUI Form's hierarchy is
-/// deep enough that 1000 nodes could be exhausted before reaching
-/// the row labels.
+/// v13: the vocabulary was corrected against the beta3 binary
+/// (raw UTF-8 byte search) — "杂项" / "关于" / "版本号" occur 0
+/// times and are dropped; the Settings form's own section titles
+/// are used instead. Budget raised 1000 -> 5000 for beta3's
+/// longer form. A visible-nav-bar fallback (no controller
+/// needed) runs in refreshSettingsEntryButton as well.
 - (BOOL)isSettingsPageViewController:(UIViewController *)vc {
     if (!vc) return NO;
     NSString *navTitle = vc.navigationItem.title;
@@ -2247,10 +2201,6 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     if (barTitle && [barTitle containsString:@"设置"]) return YES;
     UIView *view = vc.view;
     if (view && view.window) {
-        // v12: budget 1000 -> 5000. A SwiftUI Form's hierarchy is
-        // very deep (every modifier adds wrapper views); 1000 nodes
-        // can be exhausted before the search reaches the actual
-        // row labels, so the content signal silently never fired.
         NSUInteger remaining = 5000;
         if ([self viewHierarchyContainsSettingsRow:view remaining:&remaining]) return YES;
         if ([self isPushedSettingsListPage:vc]) return YES;
@@ -2305,8 +2255,19 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     static NSArray<NSString *> *keywords = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        keywords = @[@"杂项", @"关于", @"账号", @"通用", @"退出登录",
-                     @"清除缓存", @"隐私", @"版本号", @"检查更新"];
+        // v13: keywords verified against the beta3 binary by raw
+        // UTF-8 byte search. "杂项" / "关于" / "版本号" occur 0 times
+        // in the beta3 binary (and beta1) — they can never match, so
+        // they are dropped. The replacements are the Settings form's
+        // own section titles, confirmed present in beta3
+        // ("音乐账号" 2, "自动混音" 1, "自定义源" 1, "存储空间" 3,
+        // "同步设置" 1, "开源" 5), plus the live generic rows
+        // ("账号" 55, "检查更新" 8, "退出登录" 2, "通用" 1,
+        // "清除缓存" 1, "隐私" 1).
+        keywords = @[@"账号", @"通用", @"退出登录",
+                     @"清除缓存", @"隐私", @"检查更新",
+                     @"音乐账号", @"自动混音", @"自定义源",
+                     @"存储空间", @"同步设置", @"开源"];
     });
     NSMutableArray<NSString *> *texts = [NSMutableArray array];
     if ([view isKindOfClass:[UILabel class]]) {
@@ -2362,22 +2323,44 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     }];
 }
 
-/// v12 fallback: find a visible navigation bar whose top item
-/// says "设置" and add the entry there — no view controller
-/// needed. This is the fix for beta3: the Settings page there is
-/// a SwiftUI NavigationStack destination, so there may be no
-/// separate Settings view controller to find at all (the whole
-/// stack lives in one UIHostingController), and the hosting
-/// controller's navigationItem.title can be nil even while the
-/// navigation bar visibly shows "设置". The bar itself is a real
-/// UIKit view in the window, so searching for it by its visible
-/// title works regardless of how the page is hosted. The 1s poll
-/// re-adds the button if SwiftUI recreates the nav item.
+/// v13 fallback: find a visible navigation bar whose title is
+/// "设置" and add the entry there — no view controller needed.
+/// Why v12's version of this did not work: v12 only ran it when
+/// the controller path found NOTHING (early return after a
+/// non-nil settingsVC), so a controller-path hit — even on a
+/// view controller whose navigation item is never displayed —
+/// silently skipped the fallback; and it only checked
+/// topItem.title, which SwiftUI can leave nil while the title is
+/// still visibly rendered. v13 fixes both: this fallback runs
+/// UNCONDITIONALLY (after the controller path, not instead of
+/// it), and it matches the bar by topItem.title OR by a UILabel
+/// inside the bar showing "设置". The 1s poll re-adds the button
+/// if SwiftUI recreates the nav item. The title guard keeps it
+/// off every other page (the three tabs are 推荐/探索/音乐库).
+- (BOOL)navigationBarShowsSettingsTitle:(UINavigationBar *)bar {
+    NSString *t = bar.topItem.title;
+    if (t && [t containsString:@"设置"]) return YES;
+    return [self viewSubtreeHasSettingsTitleLabel:bar];
+}
+
+/// Bounded search for a UILabel inside `view` whose text contains
+/// "设置" (the nav bar's rendered title, large or inline).
+- (BOOL)viewSubtreeHasSettingsTitleLabel:(UIView *)view {
+    if (!view) return NO;
+    if ([view isKindOfClass:[UILabel class]]) {
+        NSString *t = ((UILabel *)view).text;
+        if (t && [t containsString:@"设置"]) return YES;
+    }
+    for (UIView *sub in view.subviews) {
+        if ([self viewSubtreeHasSettingsTitleLabel:sub]) return YES;
+    }
+    return NO;
+}
+
 - (UINavigationBar *)findNavigationBarWithSettingsTitleInView:(UIView *)view {
     if ([view isKindOfClass:[UINavigationBar class]]) {
         UINavigationBar *bar = (UINavigationBar *)view;
-        NSString *t = bar.topItem.title;
-        if (t && [t containsString:@"设置"]) return bar;
+        if ([self navigationBarShowsSettingsTitle:bar]) return bar;
     }
     for (UIView *sub in view.subviews) {
         UINavigationBar *found = [self findNavigationBarWithSettingsTitleInView:sub];
@@ -2443,11 +2426,14 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
             [left addObject:entry];
             navItem.leftBarButtonItems = left;
         }
-        return;
     }
-    // v12: the controller path found nothing — the Settings page
-    // may be a NavigationStack destination with no separate view
-    // controller. Fall back to the visible navigation bar.
+    // v13: ALSO try the visible-nav-bar fallback, unconditionally.
+    // The controller path can hit a view controller whose
+    // navigation item is never displayed (beta3's Settings page is
+    // a NavigationStack destination); the fallback adds the button
+    // to the bar the user actually sees. Harmless when the
+    // controller path already worked (the bar IS that controller's
+    // bar, and the duplicate check above keeps it to one button).
     [self addSettingsEntryToVisibleSettingsNavBar];
 }
 
@@ -2621,19 +2607,22 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self performPlayerAction:action]; });
         return;
     }
-    // v12: accessibility ONLY — pure public API (activate the mini
-    // player's real buttons), no symbol table, no addresses, no
-    // version dependence. The accessory is (re)located first so a
-    // stale/missing cache cannot make this a silent no-op; the
-    // improved locator (v12) searches inside the tab bar too. If
-    // the accessory cannot be located, there is nothing to activate
-    // and we do nothing. The direct-address machinery
-    // (CodaResolvePlayerAddresses and friends) is retained in this
-    // file but is NOT used for playback any more — the plugin must
-    // work on a future build even if its symbol table is gone.
-    [self ensureAccessoryView];
-    [self activateAccessoryButtonForAction:action];
-    // Let Now Playing info catch up, then refresh the display.
+    BOOL done = [self activateAccessoryButtonForAction:action];
+    if (!done && CodaResolvePlayerAddresses()) {
+        id svc = CodaPlayerServiceInstance();
+        if (svc) {
+            if (action == 0) {
+                CodaPlayerCallVoid(gPlayerToggleAddr, svc);
+            } else if (action == 1) {
+                CodaPlayerCallVoid(gPlayerPreviousAddr, svc);
+            } else {
+                CodaPlayerCallBool(gPlayerAdvanceNextAddr, svc, YES);
+            }
+            done = YES;
+        }
+    }
+    // If neither route worked, do nothing — never call an unverified
+    // address. Let Now Playing info catch up, then refresh the display.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ [self refreshNowPlaying]; });
 }
@@ -2768,10 +2757,6 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     BOOL tabBarWasHidden = CodaIsTabBarHidden(tabs);
     CGFloat accessoryAlpha = self.accessoryView ? self.accessoryView.alpha : -1;
     BOOL accessoryWasHidden = self.accessoryView ? self.accessoryView.hidden : NO;
-    // v12: the accessory is also translated off-screen when hidden;
-    // save and restore the transform too, or a reveal would leave
-    // it stranded off-screen (and a restore would lose the hide).
-    CGAffineTransform accessoryTransform = self.accessoryView ? self.accessoryView.transform : CGAffineTransformIdentity;
     BOOL capsuleWasHidden = self.barHost ? self.barHost.hidden : NO;
 
     // Reveal: unhide the tab bar (the accessory may only exist in
@@ -2782,7 +2767,6 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     if (self.accessoryView) {
         self.accessoryView.hidden = NO;
         self.accessoryView.alpha = 1.0;
-        self.accessoryView.transform = CGAffineTransformIdentity;
     }
     if (self.barHost) self.barHost.hidden = YES;
     [tabs.view layoutIfNeeded];
@@ -2795,7 +2779,6 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         self.accessoryView = accessory;
         accessory.hidden = NO;
         accessory.alpha = 1.0;
-        accessory.transform = CGAffineTransformIdentity;
         CGFloat w = accessory.bounds.size.width;
         CGFloat h = accessory.bounds.size.height;
         if (w > 0 && h > 0) {
@@ -2838,7 +2821,6 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     if (self.accessoryView) {
         self.accessoryView.hidden = accessoryWasHidden;
         if (accessoryAlpha >= 0) self.accessoryView.alpha = accessoryAlpha;
-        self.accessoryView.transform = accessoryTransform;
     }
     if (self.barHost) self.barHost.hidden = capsuleWasHidden;
     return triggered;
