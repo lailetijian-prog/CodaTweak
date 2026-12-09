@@ -665,6 +665,59 @@
 ///  清除缓存 / 隐私 / 通用). Placement uses only generic UIKit
 ///  structure: the frontmost presented view controller's root
 ///  view, top-left below the safe area / aligned with the nav bar.
+///
+///  v21 fix (2026-12-09, user report on v20 — still no entry on
+///  beta3; user sent a SECOND screenshot, this time the TOP of
+///  the Settings page, un-scrolled):
+///  DIAGNOSIS — the second screenshot proves the failure is NOT
+///  (only) scrolling: at the top, the large "设置" title AND the
+///  generic keywords ("账号管理" -> "账号", "登录账号" -> "登录")
+///  are all visible, so v20's generic detection conditions were
+///  BOTH met, yet no entry appeared. The real cause is the
+///  stickiness check: settingsEntryIsInPlace judges the nav-item
+///  button by the ARRAY (navigationItem.leftBarButtonItems
+///  contains "x插件"), not by visibility. On beta3 SwiftUI's
+///  NavigationStack renders toolbar items from the SwiftUI view's
+///  own toolbar state and IGNORES UIKit-set leftBarButtonItems —
+///  the item sits in the array forever but is never drawn. So
+///  every poll's observe sees "entry in place", missCount resets
+///  to 0 and never reaches 2, and the root-view button never
+///  fires. (v20's "wiped within milliseconds" guess was wrong:
+///  if it were wiped from the array, the miss count WOULD have
+///  reached 2.) Meanwhile the controller path deletes any tag-9001
+///  subview every poll, and the v15 nav-bar fallback only runs
+///  when NO Settings VC is found — but one IS found on beta3. So
+///  all three paths are defeated at once: nav-item in the array
+///  but invisible, 9001 subview deleted every poll, 9002 gated
+///  behind a miss count that can never be reached. Scrolling is a
+///  SECOND, independent failure (keywords scroll off-screen and
+///  v20's generic detection stops matching) — fixed by the same
+///  change below, because the new detection never looks at
+///  content keywords at all.
+///  Fix: (1) detection is the NAV BAR itself — a visible
+///  UINavigationBar showing title "设置" (topItem.title or a
+///  "设置" label in the bar) plus a "完成" button top-right,
+///  no back button. The bar never scrolls away and needs no
+///  keywords, no class names, no version numbers — still
+///  version-agnostic. (2) the entry is a UIButton added as a
+///  DIRECT SUBVIEW of that nav bar (tag 9003, top-left),
+///  ensured EVERY poll with NO miss-count gate: add if missing,
+///  bring to front if present. A subview of the real UIKit bar
+///  survives SwiftUI's nav-item rebuilds. (3) the controller
+///  path NEVER deletes a subview button again (the 9001 deletion
+///  loop is gone); it only manages the nav-item button, and the
+///  nav-bar ensure runs after it unconditionally. Once the
+///  subview is in place the nav-item "x插件" is suppressed so
+///  the two never overlap (beta1 renders the nav-item too).
+///  (4) the v20 root-view button (tag 9002) is DISABLED — the
+///  apply phase only cleans up strays now; the nav bar is a
+///  strictly better host than the sheet's root view (a root-view
+///  button can be covered by the bar, its coordinates are easy
+///  to get wrong, and a foreign subview of a
+///  UIHostingController view may not survive a re-render).
+///  Cleanup: no Settings bar, or a bar with a back button
+///  (sub-page) -> remove the subview, so it never covers a back
+///  chevron or lingers on another page.
 //
 //  STYLE SWITCHING (v9) — two ways:
 //   - "x插件" entry on the Settings page nav bar (left) → second-level
@@ -2878,9 +2931,9 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         [strongSelf handleOrientationIfChanged];
         [strongSelf maintainSafariBar];
         [strongSelf removeLeakedPluginBarIfNeeded];
-        // v20 apply AFTER the normal entry paths (add/suppress the
-        // root-view button once the miss count proves the normal
-        // entries are being wiped).
+        // v21: apply is cleanup-only now (removes a stray v20
+        // root-view button); the entry itself is ensured by
+        // refreshSettingsEntryButton above.
         [strongSelf v20ApplySettingsEntryRootButton];
     }];
 }
@@ -2889,17 +2942,9 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 /// controller path is the main entry, but on beta3 the Settings
 /// page's NavigationStack can be hosted in a way the controller
 /// walk misses, so this works from the VISIBLE navigation bar.
-/// v13 had the same idea but set topItem.leftBarButtonItems,
-/// which SwiftUI rebuilds from the view's toolbar state and can
-/// wipe. v15 instead adds a UIButton "x插件" as a DIRECT SUBVIEW
-/// of the nav bar (tag 9001, top-left): a subview of the bar is
-/// not touched by SwiftUI's nav-item rebuilds. The button is
-/// only added when the bar has no back button (a pushed page's
-/// back chevron must never be covered — the controller path
-/// handles pushed pages) and its topItem does not already carry
-/// an "x插件" nav item. It is removed when the Settings page
-/// closes or when the user navigates to a sub-page (back button
-/// appears), so it never lingers on other pages.
+/// v21: SUPERSEDED by findSettingsNavBarWithDoneButton (title
+/// "设置" + "完成", no content keywords) — this helper is kept
+/// for reference only and is no longer called.
 - (UINavigationBar *)findSettingsNavBar {
     for (UIWindow *window in [UIApplication sharedApplication].windows) {
         if (!window.rootViewController) continue;
@@ -3008,26 +3053,38 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 }
 
 /// Add the "x插件" UIButton as a direct subview of the nav bar
-/// (tag 9001, top-left). Returns YES if added or already there,
-/// NO when the bar must not carry it (back button present, or
-/// the controller path already added a nav-item entry).
+/// (tag 9003, top-left). Returns YES if added or already there,
+/// NO when the bar must not carry it (back button present).
+/// v21: tag 9003 — a NEW tag the controller path never deletes
+/// (it used to delete tag 9001 every poll, which is how beta3
+/// lost the entry). The old guard "don't add when the controller
+/// path already added a nav-item entry" is GONE: on beta3 the
+/// nav-item button sits in the array but is never rendered by
+/// SwiftUI, so its presence proves nothing. The subview is the
+/// visible entry; the caller suppresses the nav-item once the
+/// subview is in place, so the two never overlap.
 - (BOOL)addSettingsEntrySubviewButtonToNavBar:(UINavigationBar *)bar {
     if (!bar) return NO;
-    // Already there (added by an earlier poll)?
+    // Already there (added by an earlier poll)? Bring it to the
+    // front (a re-render may have covered it) and report in place.
+    // If it exists but is not actually visible, drop it and
+    // re-add below.
     for (UIView *sub in bar.subviews) {
-        if (sub.tag == 9001) return YES;
+        if (sub.tag == 9003) {
+            if ([self isViewActuallyVisible:sub]) {
+                [bar bringSubviewToFront:sub];
+                return YES;
+            }
+            [sub removeFromSuperview];
+            break;
+        }
     }
     // A back button would be covered by a top-left subview —
     // never add on a pushed page (the controller path handles
     // those).
     if (bar.backItem) return NO;
-    // The controller path already added a nav-item button —
-    // don't add a second entry.
-    for (UIBarButtonItem *item in bar.topItem.leftBarButtonItems) {
-        if ([item.title isEqualToString:@"x插件"]) return YES;
-    }
     UIButton *entry = [UIButton buttonWithType:UIButtonTypeSystem];
-    entry.tag = 9001;
+    entry.tag = 9003;
     [entry setTitle:@"x插件" forState:UIControlStateNormal];
     entry.titleLabel.font = [UIFont systemFontOfSize:17];
     [entry addTarget:self action:@selector(settingsEntrySubviewButtonTapped:)
@@ -3042,12 +3099,17 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     entry.frame = f;
     entry.autoresizingMask = UIViewAutoresizingFlexibleRightMargin | UIViewAutoresizingFlexibleBottomMargin;
     [bar addSubview:entry];
+    [bar bringSubviewToFront:entry];
     return YES;
 }
 
-/// Remove any "x插件" subview button (tag 9001) from every nav bar
-/// in every window. Called when no Settings page is open, so the
-/// button never lingers on another page.
+/// Remove any "x插件" subview button (tag 9003, plus legacy tag
+/// 9001 from v15–v20) from every nav bar in every window.
+/// Called ONLY when no Settings page is open on its root page,
+/// so the button never lingers on another page — and never while
+/// Settings is open (v21: the controller path must never delete
+/// a subview button; deletion only happens here, in the
+/// no-Settings / sub-page cleanup path).
 - (void)removeStraySettingsEntryButtons {
     for (UIWindow *window in [UIApplication sharedApplication].windows) {
         [self removeSettingsEntrySubviewButtonsInView:window];
@@ -3058,7 +3120,7 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     if (!view) return;
     if ([view isKindOfClass:[UINavigationBar class]]) {
         for (UIView *sub in [view.subviews copy]) {
-            if (sub.tag == 9001) [sub removeFromSuperview];
+            if (sub.tag == 9001 || sub.tag == 9003) [sub removeFromSuperview];
         }
     }
     for (UIView *sub in view.subviews) {
@@ -3324,62 +3386,101 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     }
 }
 
-/// v20 APPLY phase — runs AFTER refreshSettingsEntryButton (and
-/// the other heartbeat guards) in the same tick. If the entry was
-/// missing at the start of two consecutive polls while Settings
-/// was open, the normal entries are being wiped by SwiftUI's
-/// nav-item rebuilds, so the root-view button takes over. Once
-/// it exists, the nav-item "x插件" is suppressed every tick so
-/// the two texts never overlap, and the button is kept on top of
-/// the Form. On a version where the normal entry sticks (beta1)
-/// the miss count never reaches 2, so this never fires.
+/// v20 APPLY phase — v21 DISABLED it (see the v21 note in the
+/// file header): the root-view button never fires any more. This
+/// only removes a stray root-view button left over from v20, so
+/// the nav-bar subview (tag 9003, ensured by
+/// refreshSettingsEntryButton every poll with no miss-count gate)
+/// is the single entry.
 - (void)v20ApplySettingsEntryRootButton {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self v20ApplySettingsEntryRootButton]; });
         return;
     }
     if (!self.enabled) return;
-    UIView *genericRoot = [self genericSettingsRootView];
-    if (!genericRoot) {
-        self.settingsEntryMissCount = 0;
-        [self removeStraySettingsEntryRootButtons];
-        return;
+    self.settingsEntryMissCount = 0;
+    [self removeStraySettingsEntryRootButtons];
+}
+
+/// v21: does this nav bar show a "完成" (Done) button? The
+/// Settings sheet's dismiss control — a strong, version-agnostic
+/// signal that this bar belongs to the Settings SHEET (not some
+/// other page). Checked three ways because SwiftUI may realise
+/// it as a UIBarButtonItem, a UIButton custom view, or a label:
+/// rightBarButtonItems / rightBarButtonItem titles, then a
+/// bounded scan of the bar's subviews for a UIButton titled
+/// "完成" or a UILabel with text "完成". Bounded (500 nodes).
+- (BOOL)navigationBarShowsDoneButton:(UINavigationBar *)bar {
+    if (!bar) return NO;
+    UINavigationItem *topItem = bar.topItem;
+    if (topItem) {
+        for (UIBarButtonItem *item in topItem.rightBarButtonItems) {
+            if ([item.title isEqualToString:@"完成"]) return YES;
+        }
+        if ([topItem.rightBarButtonItem.title isEqualToString:@"完成"]) return YES;
     }
-    UIButton *rootButton = self.settingsRootEntryButton;
-    if (rootButton && rootButton.superview == genericRoot && [self isViewActuallyVisible:rootButton]) {
-        [self removeSettingsEntryNavItemFromSettingsVC];
-        [genericRoot bringSubviewToFront:rootButton];
-        return;
+    NSUInteger remaining = 500;
+    return [self viewSubtreeHasDoneButton:bar remaining:&remaining];
+}
+
+- (BOOL)viewSubtreeHasDoneButton:(UIView *)view remaining:(NSUInteger *)remaining {
+    if (!view || *remaining == 0) return NO;
+    (*remaining)--;
+    if ([view isKindOfClass:[UIButton class]]) {
+        NSString *t = [((UIButton *)view) titleForState:UIControlStateNormal];
+        if ([t isEqualToString:@"完成"]) return YES;
     }
-    if (self.settingsEntryMissCount < 2) return;
-    // Sub-page guard: a visible back button means the user pushed
-    // into a sub-page — never add there.
-    UINavigationBar *frontBar = [self frontmostVisibleNavBarInView:genericRoot];
-    if (frontBar && frontBar.backItem) {
-        [self removeStraySettingsEntryRootButtons];
-        return;
+    if ([view isKindOfClass:[UILabel class]] &&
+        [((UILabel *)view).text isEqualToString:@"完成"]) return YES;
+    for (UIView *sub in view.subviews) {
+        if ([self viewSubtreeHasDoneButton:sub remaining:remaining]) return YES;
+        if (*remaining == 0) return NO;
     }
-    [self removeSettingsEntryNavItemFromSettingsVC];
-    [self addSettingsEntryRootButtonToView:genericRoot];
+    return NO;
+}
+
+/// v21: find the Settings page's navigation bar, version-agnostic
+/// and scroll-independent. The bar must show the title "设置"
+/// (topItem.title or a "设置" label inside the bar — see
+/// findNavigationBarWithSettingsTitleInView) and have no back
+/// button (a pushed sub-page has one). Prefer a bar that also
+/// shows the "完成" Done button (the sheet's dismiss control);
+/// if no such bar is found, fall back to any "设置" bar without
+/// a back button — the title alone is distinctive (the three tabs
+/// are 推荐/探索/音乐库, nothing else in the app is titled
+/// "设置"). No class names, no version numbers, no content
+/// keywords — scrolling can never break this, because the bar
+/// never scrolls away.
+- (UINavigationBar *)findSettingsNavBarWithDoneButton {
+    for (int pass = 0; pass < 2; pass++) {
+        for (UIWindow *window in [UIApplication sharedApplication].windows) {
+            if (!window.rootViewController) continue;
+            UINavigationBar *bar = [self findNavigationBarWithSettingsTitleInView:window];
+            if (!bar || bar.backItem) continue;
+            if (pass == 0 && ![self navigationBarShowsDoneButton:bar]) continue;
+            return bar;
+        }
+    }
+    return nil;
 }
 
 /// Add the "x插件" button to the LEFT of the Settings page's nav
 /// bar (v7: the ONLY in-app entry — no floating pill, no persistent
-/// pill). Adds it once per page; re-adds it if SwiftUI resets the
-/// nav item on a re-render. Does nothing when the Settings page is
-/// not open.
-/// v15: the controller path below is unchanged (beta1's working
-/// entry). NEW: if it finds no Settings controller, the nav-bar
-/// fallback runs UNCONDITIONALLY — find the visible Settings nav
-/// bar (title match, then content match) and add the entry as a
-/// direct subview button (tag 9001), because v13's
-/// leftBarButtonItems fallback was wiped by SwiftUI's nav-item
-/// rebuilds. If no Settings bar is found at all, any stray
-/// subview buttons are removed, so the entry never lingers on
-/// another page. Runs in any bar style, so the user can switch
-/// styles from Settings even when the bar is currently in the
-/// original style — this is the main way back after switching
-/// to original.
+/// pill). Runs in any bar style, so the user can switch styles
+/// from Settings even when the bar is currently in the original
+/// style — this is the main way back after switching to original.
+/// v21: TWO steps, both every poll, NO miss-count gate. (1) The
+/// controller path adds the nav-item button (beta1's working
+/// entry) and NEVER touches a subview button again — the tag-9001
+/// deletion loop that used to run here is deleted; it is what
+/// killed the entry on beta3. (2) The nav-bar ensure ALWAYS runs
+/// afterwards (not only when no Settings VC is found): find the
+/// Settings nav bar (title "设置" + "完成", no back button) and
+/// make sure its top-left carries the "x插件" subview (tag 9003);
+/// once the subview is in place the nav-item "x插件" is
+/// suppressed so the two never overlap. No Settings bar, or a
+/// bar with a back button (sub-page) -> remove the subview, so
+/// it never covers a back chevron or lingers on another page.
 - (void)refreshSettingsEntryButton {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self refreshSettingsEntryButton]; });
@@ -3387,6 +3488,9 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     }
     if (!self.enabled) return;
 
+    // 1. Controller path (beta1's working entry): nav-item button
+    // only. v21: NEVER deletes a subview button, and does NOT
+    // return early — the nav-bar ensure below always runs.
     UIViewController *settingsVC = [self findSettingsViewController];
     if (settingsVC) {
         UINavigationItem *navItem = settingsVC.navigationItem;
@@ -3405,32 +3509,21 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
             [left addObject:entry];
             navItem.leftBarButtonItems = left;
         }
-        // The controller-path entry is in place; a subview button
-        // on the same bar would duplicate it.
-        UINavigationBar *bar = settingsVC.navigationController.navigationBar;
-        if (bar) {
-            for (UIView *sub in [bar.subviews copy]) {
-                if (sub.tag == 9001) [sub removeFromSuperview];
-            }
-        }
-        return;
     }
 
-    // No Settings controller found — nav-bar fallback (v15).
-    UINavigationBar *bar = [self findSettingsNavBar];
-    if (!bar) {
+    // 2. Nav-bar subview ensure (v21): runs EVERY poll, no
+    // miss-count gate. As soon as the Settings page is open, its
+    // nav bar's top-left must carry the "x插件" subview.
+    UINavigationBar *bar = [self findSettingsNavBarWithDoneButton];
+    if (!bar || bar.backItem) {
         [self removeStraySettingsEntryButtons];
         return;
     }
-    // A back button means a pushed sub-page (the button would
-    // cover the back chevron) — remove any entry and don't add.
-    if (bar.backItem) {
-        for (UIView *sub in [bar.subviews copy]) {
-            if (sub.tag == 9001) [sub removeFromSuperview];
-        }
-        return;
+    if ([self addSettingsEntrySubviewButtonToNavBar:bar]) {
+        // The subview is the visible entry; suppress the nav-item
+        // one so the two never overlap (beta1 renders it too).
+        [self removeSettingsEntryNavItemFromSettingsVC];
     }
-    [self addSettingsEntrySubviewButtonToNavBar:bar];
 }
 
 
