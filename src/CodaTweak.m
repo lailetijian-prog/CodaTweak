@@ -729,28 +729,6 @@
 //  "底栏样式"); the section header above the picker stays "底栏样式".
 //  The Safari caption gained "，左右滑动切歌". The plugin version
 //  is now called v1.25.
-//
-//  v1.26 — TWO THINGS (from v1.25):
-//  1. iOS 16–25 legacy path: the plugin now works (styles only)
-//     on iOS 16–25 too, by feature detection — a UITabBarController
-//     means the iOS 26 path (unchanged); no tab bar controller
-//     means the legacy custom bottom bar, ported from the yinfu
-//     fork's customTabInterface/legacyBottomBar (see "Legacy bottom
-//     bar (iOS 16–25 custom bar, v1.26)"). On iOS 16–25 the
-//     capsules fall back to system material (flat grey, not liquid
-//     glass) because UIGlassEffect does not exist there. UNTESTED
-//     on a real iOS 16–25 device — see the README.
-//  2. Scroll-collapse fix (iOS 26, user report 2026-12-09,
-//     v1.25): after background→foreground, scrolling stopped
-//     collapsing the bar until a tab button was tapped once. Three
-//     leaks fixed: the 1s heartbeat timer now runs in
-//     NSRunLoopCommonModes (it never fired while dragging),
-//     maintainScrollCollapse re-finds the tab bar controller first
-//     and sets .onScrollDown unconditionally, and a foreground
-//     observer re-asserts the behaviour with a .never→.onScrollDown
-//     toggle (a same-value re-set does not re-wire the scroll
-//     tracking; only a value change or a tab re-selection does).
-//     Trigger written as 切后台回来 — NOT cold start.
 //  Playback addresses are resolved at runtime, in this order:
 //   1. Look up the four PlayerService symbols in the running binary's
 //      own Mach-O symbol table (LC_SYMTAB; the binary is not stripped,
@@ -1403,26 +1381,6 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 @property (nonatomic, assign) BOOL enabled; // bundle ID matches (UI gate)
 @property (nonatomic, assign) BOOL directPlaybackAvailable; // runtime-resolved PlayerService addresses available
 @property (nonatomic, weak) UITabBarController *tabBarController;
-// v1.26: LEGACY MODE (iOS 16–25, no UITabBarController). Official Coda
-// on iOS 16–25 uses a custom bottom bar (GlassTabBar + IOSMiniPlayerBar
-// in a VStack — the fork's customTabInterface / legacyBottomBar)
-// instead of a UITabBarController, so the iOS 26 path has nothing to
-// hide. Legacy mode is chosen by FEATURE DETECTION (no tab bar
-// controller found in the key window's hierarchy), never by a version
-// string — a future Coda or iOS version cannot break the choice, and
-// the iOS 26 path is untouched when a tab bar controller exists.
-@property (nonatomic, assign) BOOL legacyMode;
-@property (nonatomic, weak) UIView *legacyRootView;       // root VC's view (UIHostingController)
-@property (nonatomic, weak) UIView *legacyChromeView;     // bottom VStack (mini player + tab bar)
-@property (nonatomic, weak) UIView *legacyTabBarView;     // GlassTabBar part (lower half of the VStack)
-@property (nonatomic, weak) UIView *legacyMiniPlayerView; // IOSMiniPlayerBar part (upper half)
-@property (nonatomic, strong) NSTimer *legacyScrollTimer; // 0.2s poll, scrollCollapse only
-@property (nonatomic, weak) UIScrollView *legacyScrollView; // tracked main scroller
-@property (nonatomic, assign) CGFloat legacyLastOffsetY;
-@property (nonatomic, assign) CGFloat legacyDownAccumulated; // fork: hide after 24pt down
-@property (nonatomic, assign) CGFloat legacyUpAccumulated;   // fork: show after 8pt up
-@property (nonatomic, assign) BOOL legacyTabBarHidden;
-@property (nonatomic, assign) NSInteger legacySelectedTab; // 0 home, 1 search, 2 library
 @property (nonatomic, strong) CodaPassthroughView *barHost; // full-screen host
 @property (nonatomic, strong) UIView *barRow;               // the 3-element row
 @property (nonatomic, strong) NSLayoutConstraint *barRowBottomConstraint;
@@ -1488,15 +1446,6 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 - (void)applyCurrentStyle;
 - (NSString *)readStyle;
 - (void)setStyle:(NSString *)style;
-// v1.26 legacy (iOS 16–25 custom bottom bar) + foreground re-assert.
-- (void)applyLegacyStyle;
-- (void)restoreLegacyChrome;
-- (void)maintainLegacySafariBar;
-- (void)legacySelectTab:(NSInteger)index;
-- (UIView *)locateLegacyMiniPlayer;
-- (BOOL)openNowPlayingViaLegacyRevealAtPoint:(CGPoint)pointInWindow;
-- (void)reassertScrollCollapseAfterForeground;
-- (void)refreshTabBarController;
 
 @end
 
@@ -1505,7 +1454,7 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 /// The plugin's own settings page, opened from the "x插件" entry in
 /// Coda's Settings page (pushed onto the Settings navigation stack).
 /// It mirrors the fork's Settings > 杂项 > 底栏样式
-/// section exactly: title "CodaTweak v1.26" (v1.25: renamed from
+/// section exactly: title "CodaTweak v1.25" (v1.25: renamed from
 /// "底栏样式" so the plugin version is visible), a segmented picker
 /// 原始版本 / 滚动收缩 / Safari 风格, and the caption
 /// "Safari 风格：竖屏底栏收成小胶囊，左推荐、右音乐库，中间上划进探索，左右滑动切歌".
@@ -1527,7 +1476,7 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v1.26";
+    self.title = @"CodaTweak v1.25";
     return self;
 }
 
@@ -1701,9 +1650,6 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 - (UIWindow *)hostWindow {
     UIWindow *w = self.tabBarController.view.window;
     if (w) return w;
-    // v1.26 legacy: no tab bar controller — the root view's window.
-    w = self.legacyRootView.window;
-    if (w) return w;
     return [self keyWindow];
 }
 
@@ -1723,9 +1669,7 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         if (!strongSelf) { [timer invalidate]; return; }
         strongSelf.installRetryCount++;
         [strongSelf installIfNeeded];
-        // v1.26: stop retrying once EITHER path installed (tab bar
-        // controller found, or legacy mode entered).
-        if (strongSelf.tabBarController || strongSelf.legacyMode || strongSelf.installRetryCount >= 15) {
+        if (strongSelf.tabBarController || strongSelf.installRetryCount >= 15) {
             [timer invalidate];
             strongSelf.installRetryTimer = nil;
         }
@@ -1745,24 +1689,8 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     if (key.rootViewController) {
         tabs = [[self class] tabBarControllerIn:key.rootViewController];
     }
-    if (tabs) {
-        self.legacyMode = NO;
-        self.tabBarController = tabs;
-    } else {
-        // v1.26 LEGACY (iOS 16–25): no UITabBarController — the app
-        // uses the custom bottom bar. Install on the root view
-        // (UIHostingController) instead; it must exist and be in a
-        // window before installing. If it is not ready yet, return
-        // and let the retry timer / next activation try again.
-        UIView *rootView = key.rootViewController.view;
-        if (!rootView || !rootView.window) return;
-        self.legacyMode = YES;
-        self.legacyRootView = rootView;
-        // The app always launches on 推荐 (home).
-        if (self.legacySelectedTab < 0 || self.legacySelectedTab > 2) {
-            self.legacySelectedTab = 0;
-        }
-    }
+    if (!tabs) return; // not ready yet; the retry timer / next activation retries
+    self.tabBarController = tabs;
 
     // v23/v24: attach the two-finger long-press entry (one
     // recogniser per window, re-attached by the 1s timer too, so a
@@ -1797,7 +1725,7 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self applyCurrentStyle]; });
         return;
     }
-    if (!self.enabled || (!self.tabBarController && !self.legacyMode)) return;
+    if (!self.enabled || !self.tabBarController) return;
 
     NSString *style = [self readStyle];
     self.currentStyle = style;
@@ -1816,12 +1744,6 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     if (!portrait) {
         [self restoreStockBar];
         CodaSetTabBarMinimizeBehavior(self.tabBarController, 1); // Never
-        return;
-    }
-
-    // v1.26 legacy: the three styles on the custom bottom bar.
-    if (self.legacyMode) {
-        [self applyLegacyStyle];
         return;
     }
 
@@ -1861,122 +1783,18 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 /// already-correct value is never re-set. Other styles are left
 /// alone here — applyCurrentStyle sets .never when switching to
 /// them, and nothing re-applies .onScrollDown behind its back.
-/// v1.26: re-find the tab bar controller from the key window root
-/// and adopt it when it changed. installIfNeeded only (re-)finds
-/// the controller on activation / window-visible / the capped retry
-/// timer; the 1s heartbeat and the viewDidAppear swizzle trusted
-/// the cached pointer forever. If SwiftUI rebuilds the root view
-/// and replaces the UITabBarController (e.g. across a
-/// background→foreground transition), the cached pointer goes
-/// stale — detached, no window — and every maintain step then
-/// reads/sets the behaviour on a dead controller while the
-/// on-screen bar keeps the default behaviour. Same stale-reference
-/// pattern as v15's accessoryView. A live controller (in a window)
-/// always wins over a detached one; when nothing is found the
-/// cached pointer is kept, never cleared.
-- (void)refreshTabBarController {
-    UIWindow *key = [self keyWindow];
-    if (!key.rootViewController) return;
-    UITabBarController *fresh = [[self class] tabBarControllerIn:key.rootViewController];
-    if (!fresh) return;
-    if (fresh != self.tabBarController && fresh.view.window) {
-        self.tabBarController = fresh;
-    }
-}
-
 - (void)maintainScrollCollapse {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self maintainScrollCollapse]; });
         return;
     }
-    if (!self.enabled) return;
-    // v1.26: re-find first — a stale cached controller makes every
-    // step below read/set a dead instance (see refreshTabBarController).
-    [self refreshTabBarController];
-    if (!self.tabBarController) return;
+    if (!self.enabled || !self.tabBarController) return;
     if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
     // v10: portrait only — never re-assert .onScrollDown in landscape.
     if (![self isPortraitInterface]) return;
-    // v1.26: set UNCONDITIONALLY. The old read-then-set trusted the
-    // getter; v11 already proved a SwiftUI-managed getter can report
-    // a value that is no longer in force (isTabBarHidden lied the
-    // same way), and then the repair was skipped forever. Setting
-    // the same value again is a visual no-op, so there is no cost
-    // to always setting it.
-    CodaSetTabBarMinimizeBehavior(self.tabBarController, 2); // OnScrollDown
-}
-
-/// v1.26 foreground re-assert — the "background→foreground breaks
-/// scroll-collapse" fix (user report 2026-12-09, v1.25).
-///
-/// What happens: the app goes to the background and comes back;
-/// scrolling no longer collapses the bar until the user taps any
-/// tab button once. The property value itself is not the problem —
-/// the heartbeat re-sets it — the problem is the scroll TRACKING:
-/// iOS 26 wires .onScrollDown to the current tab's scroll view
-/// when the behaviour CHANGES or when a tab is (re-)selected.
-/// While backgrounded that wiring is torn down; re-setting the
-/// same value (2 → 2) is a no-op to the system and does not
-/// re-wire it. Tapping a tab re-selects the tab and re-wires it —
-/// that is why one tab tap fixes it.
-///
-/// Fix: on foreground, force a real CHANGE — toggle through .never
-/// and back to .onScrollDown — so the system re-wires the tracking.
-/// It runs twice: once immediately on WillEnterForeground, and once
-/// more 0.4s later, because SwiftUI re-renders the root right after
-/// activation and can reset the behaviour again after the first
-/// toggle. No tab is switched and no button is pressed — only the
-/// behaviour value moves. When the value was already reset (getter
-/// != 2), a plain set to 2 is already a change, so no toggle is
-/// needed on that path.
-- (void)foregroundWillReturn:(NSNotification *)note {
-    (void)note;
-    if (!self.enabled || self.legacyMode) return;
-    if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
-    if (![self isPortraitInterface]) return;
-    [self reassertScrollCollapseAfterForeground];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        [self reassertScrollCollapseAfterForeground];
-    });
-}
-
-- (void)reassertScrollCollapseAfterForeground {
-    if (![NSThread isMainThread]) {
-        dispatch_async(dispatch_get_main_queue(), ^{ [self reassertScrollCollapseAfterForeground]; });
-        return;
-    }
-    if (!self.enabled || self.legacyMode) return;
-    if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
-    if (![self isPortraitInterface]) return;
-    [self refreshTabBarController];
-    UITabBarController *tabs = self.tabBarController;
-    if (!tabs) return;
-    NSInteger current = CodaGetTabBarMinimizeBehavior(tabs);
-    if (current == 2) {
-        // Already .onScrollDown — a re-set would be a no-op, so
-        // toggle through .never to force the re-wire. The return
-        // to .onScrollDown is delayed by 0.05s so the two changes
-        // land in separate run-loop turns (never coalesced), and
-        // it re-checks the style first so a style switch in that
-        // window cannot wrongly re-arm .onScrollDown.
-        CodaSetTabBarMinimizeBehavior(tabs, 1); // Never
-        __weak typeof(self) weakSelf = self;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            __strong typeof(weakSelf) strongSelf = weakSelf;
-            if (!strongSelf || !strongSelf.enabled || strongSelf.legacyMode) return;
-            if (![[strongSelf readStyle] isEqualToString:kStyleScrollCollapse]) return;
-            if (![strongSelf isPortraitInterface]) return;
-            [strongSelf refreshTabBarController];
-            UITabBarController *tabs2 = strongSelf.tabBarController;
-            if (!tabs2) return;
-            CodaSetTabBarMinimizeBehavior(tabs2, 2); // OnScrollDown
-        });
-    } else {
-        // Was reset (or never set): setting 2 IS a change, so it
-        // re-wires by itself — no toggle needed.
-        CodaSetTabBarMinimizeBehavior(tabs, 2); // OnScrollDown
+    NSInteger current = CodaGetTabBarMinimizeBehavior(self.tabBarController);
+    if (current != 2) {
+        CodaSetTabBarMinimizeBehavior(self.tabBarController, 2); // OnScrollDown
     }
 }
 
@@ -2014,7 +1832,7 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self handleOrientationIfChanged]; });
         return;
     }
-    if (!self.enabled || (!self.tabBarController && !self.legacyMode)) return;
+    if (!self.enabled || !self.tabBarController) return;
     BOOL portrait = [self isPortraitInterface];
     if (self.orientationKnown && portrait == self.lastKnownPortrait) return;
     self.lastKnownPortrait = portrait;
@@ -2146,16 +1964,7 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self removeLeakedPluginBarIfNeeded]; });
         return;
     }
-    if (!self.enabled) return;
-    // v1.26 legacy: same leak guard on the legacy path.
-    if (self.legacyMode) {
-        if (!self.barHost) return;
-        if (![[self readStyle] isEqualToString:kStyleSafari] || ![self isPortraitInterface]) {
-            [self removePluginBar];
-        }
-        return;
-    }
-    if (!self.tabBarController) return;
+    if (!self.enabled || !self.tabBarController) return;
     if (!self.barHost) return;
     if (![[self readStyle] isEqualToString:kStyleSafari] || ![self isPortraitInterface]) {
         [self removePluginBar];
@@ -2165,12 +1974,6 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 #pragma mark - Stock bar restore (original / scrollCollapse)
 
 - (void)restoreStockBar {
-    // v1.26 legacy: restore the custom bottom bar instead.
-    if (self.legacyMode) {
-        [self restoreLegacyChrome];
-        [self removePluginBar];
-        return;
-    }
     UITabBarController *tabs = self.tabBarController;
     if (!tabs) return;
 
@@ -3095,17 +2898,9 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 - (void)startSettingsEntryTimer {
     if (self.settingsEntryTimer) return;
     __weak typeof(self) weakSelf = self;
-    // v1.26: build with timerWithTimeInterval and add to
-    // NSRunLoopCommonModes (the v6 lesson, lost in v7's rewrite
-    // when the polling scroll monitor was deleted): a
-    // scheduledTimer only runs in the default run-loop mode and
-    // never fires while the user is dragging (UITrackingRunLoopMode),
-    // so maintainScrollCollapse could not re-assert .onScrollDown
-    // during the very scroll that needed it. In common modes the
-    // 1s heartbeat also fires mid-scroll.
-    NSTimer *timer = [NSTimer timerWithTimeInterval:1.0
-                                             repeats:YES
-                                               block:^(NSTimer *timer) {
+    self.settingsEntryTimer = [NSTimer scheduledTimerWithTimeInterval:1.0
+                                                              repeats:YES
+                                                                block:^(NSTimer *timer) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) { [timer invalidate]; return; }
         [strongSelf refreshSettingsEntryButton];
@@ -3120,12 +2915,8 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         // in a non-Safari style being torn down.
         [strongSelf handleOrientationIfChanged];
         [strongSelf maintainSafariBar];
-        // v1.26 legacy: same Safari guard on the custom bottom bar.
-        [strongSelf maintainLegacySafariBar];
         [strongSelf removeLeakedPluginBarIfNeeded];
     }];
-    [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
-    self.settingsEntryTimer = timer;
 }
 
 /// v15 nav-bar fallback (see refreshSettingsEntryButton): the
@@ -3616,8 +3407,6 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 }
 
 - (void)swipeUpToExplore {
-    // v1.26 legacy: activate the 探索 tab item in the custom bar.
-    if (self.legacyMode) { [self legacySelectTab:1]; return; }
     UITabBarController *tabs = self.tabBarController;
     if (!tabs || tabs.selectedIndex == 1) return;
     tabs.selectedIndex = 1;
@@ -3645,9 +3434,6 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 }
 
 - (void)selectTab:(NSInteger)index {
-    // v1.26 legacy: activate the tab item in the custom bar (the
-    // app itself handles select vs. reselect-to-root).
-    if (self.legacyMode) { [self legacySelectTab:index]; return; }
     UITabBarController *tabs = self.tabBarController;
     if (!tabs) return;
     if (tabs.selectedIndex == index) {
@@ -3755,15 +3541,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 ///  of hit-testing the accessory's own subtree. The older routes
 ///  remain as fallbacks.
 - (void)openNowPlayingAtPoint:(CGPoint)pointInWindow {
-    // v1.26 legacy: reveal the custom bottom bar instead of the
-    // tab-bar accessory. The other routes below share
-    // ensureAccessoryView, which is legacy-aware, so they work
-    // unchanged once the reveal route is swapped.
-    if (self.legacyMode) {
-        if ([self openNowPlayingViaLegacyRevealAtPoint:pointInWindow]) return;
-    } else {
-        if ([self openNowPlayingViaRevealAtPoint:pointInWindow]) return;
-    }
+    if ([self openNowPlayingViaRevealAtPoint:pointInWindow]) return;
     if ([self openNowPlayingViaHitTest]) return;
     if ([self openNowPlayingViaTapGesture]) return;
     if ([self openNowPlayingViaWidestAccessoryButton]) return;
@@ -3778,13 +3556,6 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 /// original/scrollCollapse hideAccessory never ran, so accessoryView
 /// can be nil even though the accessory is on screen).
 - (UIView *)ensureAccessoryView {
-    // v1.26 legacy: the "accessory" is the legacy mini player
-    // (upper half of the custom bottom bar).
-    if (self.legacyMode) {
-        UIView *mini = self.legacyMiniPlayerView;
-        if (mini && mini.window) return mini;
-        return [self locateLegacyMiniPlayer];
-    }
     UIView *acc = self.accessoryView;
     if (acc && acc.window) return acc;
     UITabBarController *tabs = self.tabBarController;
@@ -4201,660 +3972,9 @@ static void collectAccessibleElementsInView(UIView *view,
     return CGRectZero;
 }
 
-#pragma mark - Legacy bottom bar (iOS 16–25 custom bar, v1.26)
-
-/// v1.26: the iOS 16–25 path. Official Coda on iOS 16–25 has no
-/// UITabBarController: the bottom chrome is a SwiftUI VStack —
-/// IOSMiniPlayerBar(presentation: .legacyOverlay) over
-/// GlassTabBar — inside the root UIHostingController (the fork's
-/// customTabInterface / legacyBottomBar, same 0.1.5 code, and the
-/// official beta1/beta3 binaries both contain customTabInterface,
-/// legacyOverlay, GlassTabBar and IOSMiniPlayerBar). The fork's
-/// legacy geometry: mini player 52pt + 8pt spacing + tab bar 64pt
-/// + 6pt bottom padding = 130pt tall, 12pt side margins, bottom
-/// edge at the safe-area bottom. All three styles behave like the
-/// fork: Safari hides the whole chrome and shows the capsules;
-/// scrollCollapse hides only the tab bar on scroll down (the mini
-/// player stays, fork's BottomChromeVisibility thresholds: 24pt
-/// down to hide, 8pt up or top to show); original shows it all.
-/// iOS 16–25 has no UIGlassEffect, so the capsules fall back to
-/// the system material (flat grey, not liquid glass) — a system
-/// limit, already in CodaGlassEffect(). Everything here is
-/// frame/content matching (like the v17 sweep) — no class names,
-/// no version strings, no Swift struct hooks. If the chrome cannot
-/// be located, every method below is a safe no-op and the plugin
-/// simply does nothing on that system.
-///
-/// UNTESTED ON A REAL iOS 16–25 DEVICE: no iOS 16–25 device is
-/// available here and the user's iPhone runs iOS 26. The geometry
-/// is derived from the fork source + the official binaries'
-/// symbols; the code paths are self-checked (see the v1.26 README
-/// section) but not device-verified. Do not claim legacy behaviour
-/// works until the user tests it on an iOS 16–25 device.
-
-/// The three legacy styles (portrait only — the caller handles
-/// landscape by restoring the stock bar first).
-- (void)applyLegacyStyle {
-    NSString *style = [self readStyle];
-    self.currentStyle = style;
-    if ([style isEqualToString:kStyleSafari]) {
-        [self applyLegacySafariStyle];
-    } else if ([style isEqualToString:kStyleScrollCollapse]) {
-        // Stock chrome back (tab bar + mini player visible), then
-        // the 0.2s scroll poll hides only the tab bar on scroll
-        // down — the fork's legacy behaviour, which has no native
-        // .onScrollDown to lean on.
-        [self restoreLegacyChrome];
-        [self startLegacyScrollTimer];
-    } else {
-        // Original: stock chrome, always visible.
-        [self stopLegacyScrollTimer];
-        [self restoreLegacyChrome];
-    }
-}
-
-- (void)applyLegacySafariStyle {
-    [self stopLegacyScrollTimer];
-    [self hideLegacyChrome];
-    [self showBarRow];
-    [self startNowPlayingTimer];
-    [self refreshNowPlaying];
-}
-
-/// Find the legacy bottom chrome (the VStack) in the legacy root
-/// view: bottom-anchored (bottom edge within 110pt of the
-/// container bottom, same zone as the v17 sweep), 100–160pt tall
-/// (the fork's chrome is ~130pt; the mini player alone is 52pt
-/// and the tab bar alone is 64pt, so neither part matches), at
-/// least 80% of the container width. Scroll views are never
-/// descended into (page content), the plugin's own barHost is
-/// never touched. When several views match (SwiftUI wrappers can
-/// share the frame), the one closest to the screen bottom wins.
-/// Returns nil when nothing matches — callers treat that as
-/// "chrome not ready / not present" and do nothing.
-- (UIView *)findLegacyChromeInView:(UIView *)container {
-    if (!container || container.bounds.size.height <= 0) return nil;
-    NSMutableArray<UIView *> *candidates = [NSMutableArray array];
-    NSInteger remaining = 3000;
-    [self collectLegacyChromeCandidatesInView:container
-                                 topContainer:container
-                                   candidates:candidates
-                                    remaining:&remaining];
-    UIView *best = nil;
-    CGFloat bestBottomGap = CGFLOAT_MAX;
-    for (UIView *candidate in candidates) {
-        CGRect frame = [self untransformedFrameOfView:candidate inContainer:container];
-        CGFloat bottomGap = container.bounds.size.height - CGRectGetMaxY(frame);
-        if (bottomGap < bestBottomGap) {
-            bestBottomGap = bottomGap;
-            best = candidate;
-        }
-    }
-    return best;
-}
-
-- (void)collectLegacyChromeCandidatesInView:(UIView *)view
-                               topContainer:(UIView *)topContainer
-                                 candidates:(NSMutableArray<UIView *> *)candidates
-                                  remaining:(NSInteger *)remaining {
-    if (!view || *remaining <= 0) return;
-    for (UIView *sub in view.subviews) {
-        if (*remaining <= 0) break;
-        (*remaining)--;
-        if (sub == self.barHost) continue;
-        if ([sub isKindOfClass:[UIScrollView class]]) continue;
-        if ([self viewLooksLikeLegacyChrome:sub inContainer:topContainer]) {
-            [candidates addObject:sub];
-            continue; // a chrome match is hidden with its subtree — do not descend
-        }
-        [self collectLegacyChromeCandidatesInView:sub
-                                     topContainer:topContainer
-                                       candidates:candidates
-                                        remaining:remaining];
-    }
-}
-
-- (BOOL)viewLooksLikeLegacyChrome:(UIView *)view inContainer:(UIView *)container {
-    if (!view || view == self.barHost) return NO;
-    if ([view isKindOfClass:[UIScrollView class]]) return NO;
-    CGRect frame = [self untransformedFrameOfView:view inContainer:container];
-    CGFloat containerHeight = container.bounds.size.height;
-    CGFloat bottomGap = containerHeight - CGRectGetMaxY(frame);
-    if (bottomGap < -1.0 || bottomGap > 110.0) return NO;
-    if (frame.size.height < 100.0 || frame.size.height > 160.0) return NO;
-    if (frame.size.width < container.bounds.size.width * 0.8) return NO;
-    return YES;
-}
-
-/// The cached chrome, re-located when it detached from the window
-/// (SwiftUI rebuilds it; the v15 stale-reference lesson).
-- (UIView *)legacyChromeViewFresh {
-    UIView *cached = self.legacyChromeView;
-    if (cached && cached.window) return cached;
-    self.legacyChromeView = nil;
-    UIView *container = self.legacyRootView;
-    if (!container) return nil;
-    UIView *found = [self findLegacyChromeInView:container];
-    if (found) self.legacyChromeView = found;
-    return found;
-}
-
-/// The tab bar part of the chrome: 50–80pt tall, at least half the
-/// chrome width, bottom edge within 8pt of the chrome's bottom
-/// edge (the fork's tab bar is 64pt tall and sits at the bottom of
-/// the VStack, 6pt of bottom padding below it).
-- (UIView *)legacyTabBarFromChrome:(UIView *)chrome {
-    if (!chrome) return nil;
-    NSInteger remaining = 1000;
-    return [self legacyTabBarFromView:chrome topContainer:chrome remaining:&remaining];
-}
-
-- (UIView *)legacyTabBarFromView:(UIView *)view
-                    topContainer:(UIView *)topContainer
-                       remaining:(NSInteger *)remaining {
-    if (!view || *remaining <= 0) return nil;
-    for (UIView *sub in view.subviews) {
-        if (*remaining <= 0) break;
-        (*remaining)--;
-        if ([sub isKindOfClass:[UIScrollView class]]) continue;
-        CGRect frame = [self untransformedFrameOfView:sub inContainer:topContainer];
-        CGFloat bottomGap = topContainer.bounds.size.height - CGRectGetMaxY(frame);
-        if (frame.size.height >= 50.0 && frame.size.height <= 80.0 &&
-            frame.size.width >= topContainer.bounds.size.width * 0.5 &&
-            bottomGap >= -1.0 && bottomGap <= 8.0) {
-            return sub;
-        }
-        UIView *deeper = [self legacyTabBarFromView:sub
-                                        topContainer:topContainer
-                                           remaining:remaining];
-        if (deeper) return deeper;
-    }
-    return nil;
-}
-
-/// The mini player part of the chrome: 40–70pt tall, at least half
-/// the chrome width, bottom edge at least 30pt above the chrome's
-/// bottom edge (the fork's mini player is 52pt tall and sits 72pt
-/// above the chrome bottom: 8pt spacing + 64pt tab bar), with
-/// cover-art / title content in its subtree. The tab bar cannot
-/// match (its bottom edge is at the chrome bottom); the whole
-/// chrome cannot match (it is ~130pt tall).
-- (UIView *)legacyMiniPlayerFromChrome:(UIView *)chrome {
-    if (!chrome) return nil;
-    NSInteger remaining = 1000;
-    return [self legacyMiniPlayerFromView:chrome topContainer:chrome remaining:&remaining];
-}
-
-- (UIView *)legacyMiniPlayerFromView:(UIView *)view
-                        topContainer:(UIView *)topContainer
-                           remaining:(NSInteger *)remaining {
-    if (!view || *remaining <= 0) return nil;
-    for (UIView *sub in view.subviews) {
-        if (*remaining <= 0) break;
-        (*remaining)--;
-        if ([sub isKindOfClass:[UIScrollView class]]) continue;
-        CGRect frame = [self untransformedFrameOfView:sub inContainer:topContainer];
-        CGFloat bottomGap = topContainer.bounds.size.height - CGRectGetMaxY(frame);
-        if (frame.size.height >= 40.0 && frame.size.height <= 70.0 &&
-            frame.size.width >= topContainer.bounds.size.width * 0.5 &&
-            bottomGap >= 30.0) {
-            NSInteger budget = 300;
-            if ([self subtreeContainsImageOrLabel:sub remaining:&budget]) return sub;
-        }
-        UIView *deeper = [self legacyMiniPlayerFromView:sub
-                                            topContainer:topContainer
-                                               remaining:remaining];
-        if (deeper) return deeper;
-    }
-    return nil;
-}
-
-/// Locate (and cache) the legacy mini player. It is also the
-/// "accessory" for the tap-to-open and playback-accessibility
-/// routes (ensureAccessoryView returns it in legacy mode), so the
-/// capsule tap and the play/pause/prev/next buttons work on the
-/// legacy mini player exactly like on the iOS 26 accessory.
-- (UIView *)locateLegacyMiniPlayer {
-    UIView *mini = self.legacyMiniPlayerView;
-    if (mini && mini.window) {
-        self.accessoryView = mini;
-        return mini;
-    }
-    self.legacyMiniPlayerView = nil;
-    UIView *chrome = [self legacyChromeViewFresh];
-    if (!chrome) return nil;
-    UIView *found = [self legacyMiniPlayerFromChrome:chrome];
-    if (found) {
-        self.legacyMiniPlayerView = found;
-        self.accessoryView = found;
-    }
-    return found;
-}
-
-/// The cached tab bar part, re-located when it detached.
-- (UIView *)legacyTabBarViewFresh {
-    UIView *cached = self.legacyTabBarView;
-    if (cached && cached.window) return cached;
-    self.legacyTabBarView = nil;
-    UIView *chrome = [self legacyChromeViewFresh];
-    if (!chrome) return nil;
-    UIView *found = [self legacyTabBarFromChrome:chrome];
-    if (found) self.legacyTabBarView = found;
-    return found;
-}
-
-/// Hide the whole legacy chrome with alpha 0 IN PLACE (v9/v14
-/// lessons: never translate, never removeFromSuperview — SwiftUI
-/// rebuilds a removed view and the removal is always one step
-/// behind). The v17 frame sweep runs after it as a backstop for
-/// a rebuilt twin the locate missed. The mini player is located
-/// first so the tap-to-open / playback routes keep working while
-/// the chrome is hidden.
-- (void)hideLegacyChrome {
-    [self locateLegacyMiniPlayer];
-    UIView *chrome = [self legacyChromeViewFresh];
-    if (chrome) chrome.alpha = 0;
-    [self hideLegacyBottomChromeViews];
-}
-
-/// v17 sweep on the legacy container: hide every bottom-anchored,
-/// short, wide view by frame alone. Same worker as the iOS 26
-/// sweep, different container.
-- (void)hideLegacyBottomChromeViews {
-    if (![NSThread isMainThread]) {
-        dispatch_async(dispatch_get_main_queue(), ^{ [self hideLegacyBottomChromeViews]; });
-        return;
-    }
-    UIView *container = self.legacyRootView;
-    if (!container || container.bounds.size.height <= 0) return;
-    if (!self.hiddenBottomViews) self.hiddenBottomViews = [NSMutableArray array];
-    NSInteger remaining = 3000;
-    [self hideBottomChromeInView:container topContainer:container remaining:&remaining];
-}
-
-/// Restore the whole legacy chrome: chrome, tab bar and mini
-/// player back to alpha 1, caches cleared, sweep-hidden views
-/// restored. Called when leaving Safari / scrollCollapse, on
-/// style switch and on rotation to landscape.
-- (void)restoreLegacyChrome {
-    [self stopLegacyScrollTimer];
-    UIView *chrome = self.legacyChromeView;
-    if (chrome) chrome.alpha = 1.0;
-    UIView *tabBar = self.legacyTabBarView;
-    if (tabBar) tabBar.alpha = 1.0;
-    UIView *mini = self.legacyMiniPlayerView;
-    if (mini) mini.alpha = 1.0;
-    self.legacyChromeView = nil;
-    self.legacyTabBarView = nil;
-    self.legacyMiniPlayerView = nil;
-    self.accessoryView = nil;
-    self.legacyTabBarHidden = NO;
-    [self restoreHiddenBottomViews];
-}
-
-/// Hide only the tab bar part (scroll-collapse down): the mini
-/// player stays visible, exactly like the fork's legacy collapse.
-/// Animated like the fork's spring collapse; a re-hide is a no-op
-/// when the view is already alpha 0, and a SwiftUI re-render that
-/// put the alpha back to 1 is re-hidden by the next tick's
-/// consistency check (see legacyScrollTick).
-- (void)hideLegacyTabBar {
-    UIView *tabBar = [self legacyTabBarViewFresh];
-    if (!tabBar) return;
-    self.legacyTabBarView = tabBar;
-    if (tabBar.alpha == 0) {
-        self.legacyTabBarHidden = YES;
-        return;
-    }
-    self.legacyTabBarHidden = YES;
-    [UIView animateWithDuration:0.25 animations:^{
-        tabBar.alpha = 0;
-    }];
-}
-
-/// Show the tab bar part again (scroll-collapse up / top / tab
-/// switch). Animated; already-visible is a no-op.
-- (void)showLegacyTabBar {
-    UIView *tabBar = self.legacyTabBarView;
-    if (tabBar && tabBar.alpha == 1.0) {
-        self.legacyTabBarHidden = NO;
-        return;
-    }
-    if (!tabBar) {
-        self.legacyTabBarHidden = NO;
-        return;
-    }
-    self.legacyTabBarHidden = NO;
-    [UIView animateWithDuration:0.25 animations:^{
-        tabBar.alpha = 1.0;
-    }];
-}
-
-/// Safari guard on the legacy path (1s heartbeat + every page
-/// appearance): while the style is Safari in portrait, the chrome
-/// must stay hidden and the capsule row must exist. The app's own
-/// SwiftUI re-render can bring the chrome back behind the
-/// plugin's back; the heartbeat re-hides it within one tick.
-- (void)maintainLegacySafariBar {
-    if (![NSThread isMainThread]) {
-        dispatch_async(dispatch_get_main_queue(), ^{ [self maintainLegacySafariBar]; });
-        return;
-    }
-    if (!self.enabled || !self.legacyMode) return;
-    if (![[self readStyle] isEqualToString:kStyleSafari]) return;
-    if (![self isPortraitInterface]) return;
-    UIView *chrome = [self legacyChromeViewFresh];
-    if (chrome && chrome.alpha != 0) chrome.alpha = 0;
-    if (!self.barHost) [self showBarRow];
-    [self refreshBarVisibility];
-    [self hideLegacyBottomChromeViews];
-}
-
-#pragma mark - Legacy scroll-collapse poll (v1.26)
-
-/// The legacy scroll poll. iOS 16–25 has no native
-/// .onScrollDown, so scroll-collapse is done the v4/v6 way:
-/// poll the main content scroller's contentOffset and hide
-/// only the tab bar part on sustained downward scrolling.
-/// The timer is built with timerWithTimeInterval and added to
-/// NSRunLoopCommonModes (the v6 lesson — a scheduledTimer only
-/// runs in the default mode and never fires while the user is
-/// dragging, so the offsets that matter would never be seen).
-/// Thresholds are the fork's BottomChromeScrollObserver ones:
-/// 24pt accumulated down to hide, 8pt accumulated up (or back
-/// to the top) to show.
-- (void)startLegacyScrollTimer {
-    if (self.legacyScrollTimer) return;
-    NSTimer *timer = [NSTimer timerWithTimeInterval:0.2
-                                             target:self
-                                           selector:@selector(legacyScrollTick)
-                                           userInfo:nil
-                                            repeats:YES];
-    [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
-    self.legacyScrollTimer = timer;
-    self.legacyLastOffsetY = 0;
-    self.legacyDownAccumulated = 0;
-    self.legacyUpAccumulated = 0;
-}
-
-- (void)stopLegacyScrollTimer {
-    [self.legacyScrollTimer invalidate];
-    self.legacyScrollTimer = nil;
-    self.legacyScrollView = nil;
-}
-
-- (void)legacyScrollTick {
-    if (![NSThread isMainThread]) {
-        dispatch_async(dispatch_get_main_queue(), ^{ [self legacyScrollTick]; });
-        return;
-    }
-    if (!self.enabled || !self.legacyMode) return;
-    if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
-    if (![self isPortraitInterface]) return;
-    UIScrollView *sv = [self legacyActiveScrollView];
-    if (!sv) return;
-    if (sv != self.legacyScrollView) {
-        // Scroll view changed (tab switch / new page): reset the
-        // accumulators and restore the tab bar, like the fork's
-        // BottomChromeVisibility.reset() on tab switch.
-        self.legacyScrollView = sv;
-        self.legacyLastOffsetY = sv.contentOffset.y;
-        self.legacyDownAccumulated = 0;
-        self.legacyUpAccumulated = 0;
-        [self showLegacyTabBar];
-        return;
-    }
-    CGFloat y = sv.contentOffset.y;
-    CGFloat delta = y - self.legacyLastOffsetY;
-    self.legacyLastOffsetY = y;
-    // Back at the top: always show the tab bar.
-    if (y <= 0) {
-        self.legacyDownAccumulated = 0;
-        self.legacyUpAccumulated = 0;
-        [self showLegacyTabBar];
-        return;
-    }
-    if (delta > 0) {
-        self.legacyDownAccumulated += delta;
-        self.legacyUpAccumulated = 0;
-        if (self.legacyDownAccumulated >= 24.0) {
-            self.legacyDownAccumulated = 0;
-            [self hideLegacyTabBar];
-        }
-    } else if (delta < 0) {
-        self.legacyUpAccumulated += -delta;
-        self.legacyDownAccumulated = 0;
-        if (self.legacyUpAccumulated >= 8.0) {
-            self.legacyUpAccumulated = 0;
-            [self showLegacyTabBar];
-        }
-    }
-    // Consistency check: a SwiftUI re-render can put the tab bar
-    // alpha back to 1 behind the poll's back; if the bar should
-    // be hidden and it is visible again, hide it now instead of
-    // waiting for another 24pt of scrolling.
-    if (self.legacyTabBarHidden) {
-        UIView *tabBar = self.legacyTabBarView;
-        if (tabBar && tabBar.window && tabBar.alpha != 0) tabBar.alpha = 0;
-    }
-}
-
-/// The current tab's main vertical scroll view: the largest
-/// UIScrollView in the legacy root view that scrolls vertically
-/// (content taller than bounds) and is on screen. Horizontal
-/// shelves are short (height < 300pt) and never match; the main
-/// page scroller is full-screen-ish. Bounded walk (3000 nodes),
-/// never descends into the plugin's own barHost. Returns nil on
-/// pages without a scroll view (e.g. FM) — the tick then does
-/// nothing, exactly like the fork's observer.
-- (UIScrollView *)legacyActiveScrollView {
-    UIView *container = self.legacyRootView;
-    if (!container) return nil;
-    UIScrollView *best = nil;
-    CGFloat bestArea = 0;
-    NSInteger remaining = 3000;
-    [self legacyActiveScrollViewInView:container
-                          topContainer:container
-                                  best:&best
-                              bestArea:&bestArea
-                             remaining:&remaining];
-    return best;
-}
-
-- (void)legacyActiveScrollViewInView:(UIView *)view
-                        topContainer:(UIView *)topContainer
-                                best:(UIScrollView **)best
-                            bestArea:(CGFloat *)bestArea
-                           remaining:(NSInteger *)remaining {
-    if (!view || *remaining <= 0) return;
-    for (UIView *sub in view.subviews) {
-        if (*remaining <= 0) break;
-        (*remaining)--;
-        if (sub == self.barHost) continue;
-        if ([sub isKindOfClass:[UIScrollView class]]) {
-            UIScrollView *sv = (UIScrollView *)sub;
-            if (sv.window && !sv.hidden && sv.alpha > 0 &&
-                sv.bounds.size.height > 300.0 &&
-                sv.bounds.size.width >= topContainer.bounds.size.width * 0.8 &&
-                sv.contentSize.height > sv.bounds.size.height + 50.0) {
-                CGFloat area = sv.bounds.size.width * sv.bounds.size.height;
-                if (area > *bestArea) {
-                    *bestArea = area;
-                    *best = sv;
-                }
-            }
-            // Do not descend into a scroll view: its inner
-            // scrollers (horizontal shelves) are never the main one.
-            continue;
-        }
-        [self legacyActiveScrollViewInView:sub
-                              topContainer:topContainer
-                                      best:best
-                                  bestArea:bestArea
-                                 remaining:remaining];
-    }
-}
-
-#pragma mark - Legacy tab switching + Now Playing open (v1.26)
-
-/// Switch tabs on the legacy path by activating the GlassTabBar
-/// item at index (0 推荐, 1 探索, 2 音乐库). The chrome is
-/// revealed in place first (alpha 1, capsule hidden), the item
-/// is activated, and the chrome is hidden again synchronously
-/// in the same run-loop turn — the same reveal pattern as
-/// openNowPlayingViaReveal, so the chrome never visibly flashes.
-/// The app itself handles select vs. reselect-to-root (the
-/// fork's GlassTabBar calls onReselect for the selected tab).
-/// A tab switch always restores the tab bar (fork's reset()).
-- (void)legacySelectTab:(NSInteger)index {
-    if (index < 0 || index > 2) return;
-    self.legacySelectedTab = index;
-    UIView *chrome = [self legacyChromeViewFresh];
-    CGFloat savedAlpha = chrome ? chrome.alpha : -1;
-    if (chrome) chrome.alpha = 1.0;
-    // The sweep may have hidden parts individually (home-button
-    // devices); bring them back for the activation, then hide
-    // everything again afterwards.
-    [self restoreHiddenBottomViews];
-    BOOL capsuleWasHidden = self.barHost ? self.barHost.hidden : NO;
-    if (self.barHost) self.barHost.hidden = YES;
-    [self.legacyRootView layoutIfNeeded];
-    [self legacyActivateTabItemAtIndex:index];
-    if (chrome) chrome.alpha = (savedAlpha >= 0 ? savedAlpha : 0);
-    if (self.barHost) self.barHost.hidden = capsuleWasHidden;
-    if (chrome && chrome.alpha == 0) {
-        // Safari: chrome hidden again — sweep backstop for twins.
-        [self hideLegacyBottomChromeViews];
-    }
-    if ([[self readStyle] isEqualToString:kStyleScrollCollapse]) {
-        [self showLegacyTabBar];
-        self.legacyDownAccumulated = 0;
-        self.legacyUpAccumulated = 0;
-        self.legacyScrollView = nil;
-    }
-    [self refreshTabButtons];
-}
-
-/// Activate the GlassTabBar item at index by accessibility:
-/// prefer the button whose label contains the tab title
-/// (推荐 / 探索 / 音乐库); fall back to the positional mapping
-/// over the buttons sorted left-to-right (the tab bar has
-/// exactly three items). The tab bar must be VISIBLE (alpha 1)
-/// when this runs — the caller reveals the chrome first.
-/// Returns YES if a button was activated.
-- (BOOL)legacyActivateTabItemAtIndex:(NSInteger)index {
-    UIView *tabBar = [self legacyTabBarViewFresh];
-    if (!tabBar) return NO;
-    NSArray<NSString *> *titles = @[@"推荐", @"探索", @"音乐库"];
-    NSString *want = titles[(NSUInteger)index];
-    NSMutableArray<id> *found = [NSMutableArray array];
-    NSMutableSet<NSValue *> *visited = [NSMutableSet set];
-    NSUInteger remaining = kAccessibilityVisitBudget;
-    collectAccessibleElementsInView(tabBar, found, visited, &remaining);
-    for (id el in found) {
-        NSString *label = nil;
-        if ([el respondsToSelector:@selector(accessibilityLabel)]) label = [el accessibilityLabel];
-        if (label && [label containsString:want]) {
-            if ([el respondsToSelector:@selector(accessibilityActivate)]) {
-                return [el accessibilityActivate];
-            }
-        }
-    }
-    NSMutableArray<id> *buttons = [NSMutableArray array];
-    for (id el in found) {
-        if ([el respondsToSelector:@selector(accessibilityTraits)] &&
-            ([el accessibilityTraits] & UIAccessibilityTraitButton) != 0) {
-            [buttons addObject:el];
-        }
-    }
-    [buttons sortUsingComparator:^NSComparisonResult(id a, id b) {
-        CGRect fa = [self accessibilityFrameOf:a];
-        CGRect fb = [self accessibilityFrameOf:b];
-        CGFloat ca = CGRectGetMidX(fa);
-        CGFloat cb = CGRectGetMidX(fb);
-        if (ca < cb) return NSOrderedAscending;
-        if (ca > cb) return NSOrderedDescending;
-        return NSOrderedSame;
-    }];
-    if (buttons.count == 3) {
-        id target = buttons[(NSUInteger)index];
-        if ([target respondsToSelector:@selector(accessibilityActivate)]) {
-            return [target accessibilityActivate];
-        }
-    }
-    return NO;
-}
-
-/// Route 0 for legacy (mirrors openNowPlayingViaRevealAtPoint):
-/// briefly reveal the whole chrome in place (alpha 1, capsule
-/// hidden, sweep-hidden parts restored), locate the mini player
-/// fresh, hit-test the WINDOW at its track-summary point with
-/// UIKit's real hitTest, press the UIControl / fire the tap
-/// gesture / activate the widest button, and restore the Safari
-/// hiding synchronously in the same run-loop turn. Every path
-/// restores the plugin UI, success or failure.
-- (BOOL)openNowPlayingViaLegacyRevealAtPoint:(CGPoint)pointInWindow {
-    UIWindow *window = [self hostWindow];
-    UIView *chrome = [self legacyChromeViewFresh];
-    if (!chrome || !window) return NO;
-    CGFloat chromeAlpha = chrome.alpha;
-    BOOL capsuleWasHidden = self.barHost ? self.barHost.hidden : NO;
-    chrome.alpha = 1.0;
-    [self restoreHiddenBottomViews];
-    if (self.barHost) self.barHost.hidden = YES;
-    [self.legacyRootView layoutIfNeeded];
-    BOOL triggered = NO;
-    UIView *mini = [self locateLegacyMiniPlayer];
-    if (mini) {
-        self.accessoryView = mini;
-        CGFloat w = mini.bounds.size.width;
-        CGFloat h = mini.bounds.size.height;
-        if (w > 0 && h > 0) {
-            CGPoint trackPoint = [mini convertPoint:CGPointMake(w * 0.25, h * 0.5) toView:window];
-            CGPoint tapInMini = [window convertPoint:pointInWindow toView:mini];
-            if (tapInMini.x > 0 && tapInMini.x < w * 0.7 &&
-                tapInMini.y > 0 && tapInMini.y < h) {
-                trackPoint = pointInWindow;
-            }
-            UIView *hit = [window hitTest:trackPoint withEvent:nil];
-            UIView *v = hit;
-            while (v && v != window) {
-                if ([v isKindOfClass:[UIControl class]]) {
-                    UIControl *control = (UIControl *)v;
-                    if (control.enabled) {
-                        [control sendActionsForControlEvents:UIControlEventTouchUpInside];
-                        triggered = YES;
-                    }
-                    break;
-                }
-                v = v.superview;
-            }
-            if (!triggered) triggered = [self fireTapGestureInView:mini];
-            if (!triggered) triggered = [self openNowPlayingViaWidestAccessoryButton];
-        }
-    }
-    // Restore: this route only runs from the Safari capsule, so
-    // Safari hiding is in force — chrome back to its saved alpha
-    // (0 in Safari) and the sweep backstop for any twin.
-    if (self.barHost) self.barHost.hidden = capsuleWasHidden;
-    chrome.alpha = chromeAlpha;
-    if (chrome.alpha == 0) [self hideLegacyBottomChromeViews];
-    return triggered;
-}
-
 #pragma mark - Tab button highlight
 
 - (void)refreshTabButtons {
-    // v1.26 legacy: no UITabBarController to read the selection
-    // from — highlight from the plugin's own tracked tab.
-    if (self.legacyMode) {
-        UIColor *accent = [self accentColor];
-        self.homeButton.tintColor =
-            (self.legacySelectedTab == 0) ? accent : [UIColor secondaryLabelColor];
-        self.libraryButton.tintColor =
-            (self.legacySelectedTab == 2) ? accent : [UIColor secondaryLabelColor];
-        return;
-    }
     UITabBarController *tabs = self.tabBarController;
     if (!tabs) return;
     NSInteger selected = tabs.selectedIndex;
@@ -5162,8 +4282,6 @@ static void collectAccessibleElementsInView(UIView *view,
     [[CodaTweakManager sharedManager] refreshBarVisibility];
     [[CodaTweakManager sharedManager] handleOrientationIfChanged];
     [[CodaTweakManager sharedManager] maintainSafariBar];
-    // v1.26 legacy: same Safari guard on the custom bottom bar.
-    [[CodaTweakManager sharedManager] maintainLegacySafariBar];
     [[CodaTweakManager sharedManager] removeLeakedPluginBarIfNeeded];
 }
 
@@ -5233,14 +4351,6 @@ __attribute__((constructor)) static void CodaTweakInit(void) {
         [center addObserver:manager
                    selector:@selector(installIfNeeded)
                        name:UIApplicationDidBecomeActiveNotification
-                     object:nil];
-        // v1.26: foreground return — re-assert .onScrollDown with a
-        // toggle (see foregroundWillReturn:). DidBecomeActive alone
-        // is not enough: it fires before SwiftUI's foreground
-        // re-render, which can reset the behaviour again afterwards.
-        [center addObserver:manager
-                   selector:@selector(foregroundWillReturn:)
-                       name:UIApplicationWillEnterForegroundNotification
                      object:nil];
         [center addObserver:manager
                    selector:@selector(installIfNeeded)
