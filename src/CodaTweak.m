@@ -618,6 +618,54 @@
 ///  playback control, orientation split and dismissal
 ///  transition are untouched.
 ///
+///  v20 fix (2026-12-09, user report on v19 - works on beta1, no
+///  entry on beta3; user also requires the entry to keep working
+///  on FUTURE Coda versions, ignoring version numbers):
+///  DIAGNOSIS: the controller path DOES find the Settings VC on
+///  beta3 (same SettingsView type as beta1, same file hash; the
+///  visible "账号管理" header matches the "账号" keyword - the
+///  content search only ever sees visible rows, and that header
+///  is visible). It adds "x插件" to navItem.leftBarButtonItems,
+///  then returns early AND removes any tag-9001 subview button -
+///  so the v15 nav-bar fallback never runs on beta3. But SwiftUI's
+///  NavigationStack rebuilds the navigation item from its toolbar
+///  state on every re-render, discarding UIKit-set
+///  leftBarButtonItems. beta3's Settings page re-renders
+///  constantly (five account cards with async avatars/login
+///  states, plus the new AutoMix/RunLog sections), so the button
+///  is wiped within milliseconds of each 1s poll re-adding it -
+///  effectively never visible. beta1's page re-renders rarely, so
+///  the same button sticks there. The screenshot confirms the
+///  shape: a sheet, "完成" capsule top-right, large "设置" title
+///  below the nav-bar area, top-left empty. The new beta3 IPA the
+///  user re-sent is byte-identical to the previous beta3 (same
+///  SHA-256, build 18), so the earlier binary analysis applies.
+///  Fix: stop depending on the nav bar / nav item entirely. The
+///  entry is added as a direct subview of the Settings sheet's
+///  root view (tag 9002, top-left), which no nav-item rebuild can
+///  touch. The controller path and the v15 nav-bar fallback are
+///  NOT modified - only two calls are added at the trigger sites
+///  (1s timer + viewDidAppear swizzle), split into observe/apply:
+///  the normal paths' nav-item button is re-added every poll, so
+///  "present right now" proves nothing - it must SURVIVE between
+///  polls. v20Observe runs BEFORE refreshSettingsEntryButton in
+///  the same tick and counts consecutive polls where Settings was
+///  open but no entry was in place at tick start; v20Apply runs
+///  AFTER the normal paths and, after two such misses, adds the
+///  root-view button (and suppresses the nav-item "x插件" while
+///  it is active, so the two texts never overlap). On a version
+///  where the normal entry sticks (beta1) the miss count never
+///  reaches 2, so this never fires and beta1 is unchanged.
+///  VERSION-AGNOSTIC (the user's requirement): no class names
+///  (never CodaCore.SettingsView), no version/build numbers, no
+///  version-specific section names (no 自动混音/音乐账号/自定义源/
+///  存储空间/同步设置/开源). Detection uses only signals every
+///  Coda version's Settings page has: a visible "设置" title plus
+///  a generic settings keyword (账号 / 登录 / 退出登录 / 检查更新 /
+///  清除缓存 / 隐私 / 通用). Placement uses only generic UIKit
+///  structure: the frontmost presented view controller's root
+///  view, top-left below the safe area / aligned with the nav bar.
+//
 //  STYLE SWITCHING (v9) — two ways:
 //   - "x插件" entry on the Settings page nav bar (left) → second-level
 //     settings page (pushed). This is the main entry.
@@ -1346,6 +1394,14 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 @property (nonatomic, strong) NSTimer *installRetryTimer;
 @property (nonatomic, assign) NSInteger installRetryCount;
 @property (nonatomic, strong) NSTimer *settingsEntryTimer; // polls for the Settings page
+// v20: consecutive polls where the Settings page was open but no
+// "x插件" entry was in place at tick start (the normal paths'
+// nav-item button is re-added every poll, so only survival
+// between polls proves it sticks). The root-view fallback
+// button (tag 9002), if added, is tracked weakly so it nils
+// out if the app removes it.
+@property (nonatomic, assign) NSInteger settingsEntryMissCount;
+@property (nonatomic, weak) UIButton *settingsRootEntryButton;
 // v9: the long-press style switchers are DELETED (capsule + native
 // tab bar) at the user's request — entry is the Settings page
 // "x插件" button and system Settings only.
@@ -2809,6 +2865,9 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
                                                                 block:^(NSTimer *timer) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) { [timer invalidate]; return; }
+        // v20 observe BEFORE the normal entry paths (stickiness is
+        // judged on what survived from the previous tick).
+        [strongSelf v20ObserveSettingsEntry];
         [strongSelf refreshSettingsEntryButton];
         // v8 heartbeat: keep .onScrollDown in force while the style
         // is scrollCollapse (the app's re-render can reset it).
@@ -2819,6 +2878,10 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         [strongSelf handleOrientationIfChanged];
         [strongSelf maintainSafariBar];
         [strongSelf removeLeakedPluginBarIfNeeded];
+        // v20 apply AFTER the normal entry paths (add/suppress the
+        // root-view button once the miss count proves the normal
+        // entries are being wiped).
+        [strongSelf v20ApplySettingsEntryRootButton];
     }];
 }
 
@@ -3010,6 +3073,294 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     } else {
         [self presentPluginSettingsModally];
     }
+}
+
+/// v20 generic Settings entry fallback — root-view button (tag 9002).
+/// See the v20 note in the file header for the full diagnosis.
+/// The controller path and the v15 nav-bar fallback are NOT
+/// modified; this is a third, independent path that only runs
+/// when the normal paths' entries do not stick, and it does not
+/// depend on the nav bar or the nav item at all.
+
+/// Is this view actually on screen? The view and every ancestor
+/// must be unhidden with alpha > 0.01, and the view must be in a
+/// window. (A hidden ancestor hides the whole subtree. A view
+/// scrolled out of a scroll view is still "in a window", so this
+/// is a visibility floor, not a full occlusion test — good enough
+/// for title/keyword detection, which also requires the "设置"
+/// title to be the visible one.)
+- (BOOL)isViewActuallyVisible:(UIView *)view {
+    if (!view || !view.window) return NO;
+    for (UIView *v = view; v; v = v.superview) {
+        if (v.hidden || v.alpha <= 0.01) return NO;
+    }
+    return YES;
+}
+
+/// Visible UILabel whose text contains "设置" in this subtree.
+/// Bounded so the 1s poll cannot stall.
+- (BOOL)viewSubtreeHasVisibleSettingsTitle:(UIView *)view remaining:(NSUInteger *)remaining {
+    if (!view || *remaining == 0) return NO;
+    (*remaining)--;
+    if ([view isKindOfClass:[UILabel class]] &&
+        [((UILabel *)view).text containsString:@"设置"] &&
+        [self isViewActuallyVisible:view]) return YES;
+    for (UIView *sub in view.subviews) {
+        if ([self viewSubtreeHasVisibleSettingsTitle:sub remaining:remaining]) return YES;
+        if (*remaining == 0) return NO;
+    }
+    return NO;
+}
+
+/// Does this single view carry a GENERIC settings keyword?
+/// Version-agnostic by design: only words every Coda version's
+/// Settings page has. Deliberately NOT the version-specific
+/// section names (自动混音 is beta3-only; 自定义源/存储空间/
+/// 同步设置/开源/音乐账号 may not exist in other versions).
+- (BOOL)viewTextMatchesGenericSettingsKeyword:(UIView *)view {
+    static NSArray<NSString *> *keywords = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        keywords = @[@"账号", @"登录", @"退出登录", @"检查更新",
+                     @"清除缓存", @"隐私", @"通用"];
+    });
+    NSMutableArray<NSString *> *texts = [NSMutableArray array];
+    if ([view isKindOfClass:[UILabel class]]) {
+        NSString *t = ((UILabel *)view).text;
+        if (t.length > 0) [texts addObject:t];
+    }
+    if ([view isKindOfClass:[UIButton class]]) {
+        NSString *t = [((UIButton *)view) titleForState:UIControlStateNormal];
+        if (t.length > 0) [texts addObject:t];
+    }
+    NSString *ax = view.accessibilityLabel;
+    if (ax.length > 0) [texts addObject:ax];
+    for (NSString *t in texts) {
+        for (NSString *keyword in keywords) {
+            if ([t containsString:keyword]) return YES;
+        }
+    }
+    return NO;
+}
+
+/// Visible label/button/accessibility label carrying a generic
+/// settings keyword in this subtree. Bounded.
+- (BOOL)viewSubtreeHasVisibleGenericSettingsKeyword:(UIView *)view remaining:(NSUInteger *)remaining {
+    if (!view || *remaining == 0) return NO;
+    (*remaining)--;
+    if ([self viewTextMatchesGenericSettingsKeyword:view] &&
+        [self isViewActuallyVisible:view]) return YES;
+    for (UIView *sub in view.subviews) {
+        if ([self viewSubtreeHasVisibleGenericSettingsKeyword:sub remaining:remaining]) return YES;
+        if (*remaining == 0) return NO;
+    }
+    return NO;
+}
+
+/// The root view of the frontmost presented Settings sheet, or
+/// nil. Generic and version-agnostic: the frontmost presented
+/// view controller's view must show a visible "设置" title AND a
+/// generic settings keyword. No class names, no version/build
+/// numbers, no version-specific section names. A pushed sub-page
+/// has no visible "设置" title (its own title replaces it, and
+/// the root page's view leaves the hierarchy on push), so this
+/// never matches a sub-page. Returns nil when nothing is
+/// presented (a pushed Settings page is the controller path's
+/// job, not this fallback's).
+- (UIView *)genericSettingsRootView {
+    for (UIWindow *window in [[UIApplication sharedApplication].windows reverseObjectEnumerator]) {
+        if (!window.rootViewController) continue;
+        UIViewController *top = window.rootViewController;
+        while (top.presentedViewController) top = top.presentedViewController;
+        UIView *rootView = top.view;
+        if (!rootView || !rootView.window) continue;
+        NSUInteger remaining = 5000;
+        if (![self viewSubtreeHasVisibleSettingsTitle:rootView remaining:&remaining]) continue;
+        remaining = 5000;
+        if (![self viewSubtreeHasVisibleGenericSettingsKeyword:rootView remaining:&remaining]) continue;
+        return rootView;
+    }
+    return nil;
+}
+
+/// Visible subview with this tag anywhere in the subtree (bounded).
+- (BOOL)viewSubtreeHasVisibleEntrySubview:(UIView *)view tag:(NSInteger)tag {
+    NSUInteger remaining = 5000;
+    return [self viewSubtreeHasVisibleEntrySubview:view tag:tag remaining:&remaining];
+}
+
+- (BOOL)viewSubtreeHasVisibleEntrySubview:(UIView *)view tag:(NSInteger)tag remaining:(NSUInteger *)remaining {
+    if (!view || *remaining == 0) return NO;
+    (*remaining)--;
+    if (view.tag == tag && [self isViewActuallyVisible:view]) return YES;
+    for (UIView *sub in view.subviews) {
+        if ([self viewSubtreeHasVisibleEntrySubview:sub tag:tag remaining:remaining]) return YES;
+        if (*remaining == 0) return NO;
+    }
+    return NO;
+}
+
+/// Is any "x插件" entry currently in place anywhere? A nav-item
+/// button on a found Settings VC, a visible tag-9001 subview in a
+/// nav bar, or the visible tag-9002 root-view button. Used by
+/// v20Observe to tell whether the normal paths' entries are
+/// surviving between polls.
+- (BOOL)settingsEntryIsInPlace {
+    UIButton *rootButton = self.settingsRootEntryButton;
+    if (rootButton && [self isViewActuallyVisible:rootButton]) return YES;
+    UIViewController *settingsVC = [self findSettingsViewController];
+    if (settingsVC) {
+        for (UIBarButtonItem *item in settingsVC.navigationItem.leftBarButtonItems) {
+            if ([item.title isEqualToString:@"x插件"]) return YES;
+        }
+        UINavigationBar *bar = settingsVC.navigationController.navigationBar;
+        if (bar) {
+            for (UIView *sub in bar.subviews) {
+                if (sub.tag == 9001 && [self isViewActuallyVisible:sub]) return YES;
+            }
+        }
+        return NO;
+    }
+    // No Settings controller found — the v15 nav-bar fallback may
+    // still have put a 9001 subview on some bar; scan for it.
+    for (UIWindow *window in [UIApplication sharedApplication].windows) {
+        if ([self viewSubtreeHasVisibleEntrySubview:window tag:9001]) return YES;
+    }
+    return NO;
+}
+
+/// Add the "x插件" button as a direct subview of the Settings
+/// sheet's root view (tag 9002, top-left). Returns YES if added
+/// or already there. Positioned to sit where the nav bar's left
+/// button would sit: vertically centred in the nav bar's
+/// standard 44pt area when a nav bar is found in the root view,
+/// otherwise just below the safe area. A subview of the root
+/// view is not touched by SwiftUI's nav-item rebuilds.
+- (BOOL)addSettingsEntryRootButtonToView:(UIView *)rootView {
+    if (!rootView) return NO;
+    UIButton *existing = self.settingsRootEntryButton;
+    if (existing && existing.superview == rootView && [self isViewActuallyVisible:existing]) {
+        [rootView bringSubviewToFront:existing];
+        return YES;
+    }
+    if (existing) [existing removeFromSuperview];
+    UIButton *entry = [UIButton buttonWithType:UIButtonTypeSystem];
+    entry.tag = 9002;
+    [entry setTitle:@"x插件" forState:UIControlStateNormal];
+    entry.titleLabel.font = [UIFont systemFontOfSize:17];
+    [entry addTarget:self action:@selector(settingsEntrySubviewButtonTapped:)
+        forControlEvents:UIControlEventTouchUpInside];
+    [entry sizeToFit];
+    CGRect f = entry.frame;
+    f.origin.x = 16;
+    CGFloat y = rootView.safeAreaInsets.top + 8;
+    UINavigationBar *bar = [self frontmostVisibleNavBarInView:rootView];
+    if (bar) {
+        CGRect barFrame = [bar convertRect:bar.bounds toView:rootView];
+        if (!CGRectIsEmpty(barFrame) && barFrame.size.height > 0) {
+            CGFloat barH = MIN(barFrame.size.height, 44.0);
+            CGFloat centred = barFrame.origin.y + (barH - f.size.height) / 2.0;
+            if (centred >= barFrame.origin.y) y = centred;
+        }
+    }
+    f.origin.y = y;
+    f.size.width += 12;
+    entry.frame = f;
+    entry.autoresizingMask = UIViewAutoresizingFlexibleRightMargin | UIViewAutoresizingFlexibleBottomMargin;
+    [rootView addSubview:entry];
+    [rootView bringSubviewToFront:entry];
+    self.settingsRootEntryButton = entry;
+    return YES;
+}
+
+/// Remove the root-view fallback button (tag 9002), if any. The
+/// weak reference nils out on its own if the app removes the
+/// button, so there is nothing to scan for.
+- (void)removeStraySettingsEntryRootButtons {
+    UIButton *button = self.settingsRootEntryButton;
+    if (!button) return;
+    [button removeFromSuperview];
+    self.settingsRootEntryButton = nil;
+}
+
+/// Remove the "x插件" item from the Settings VC's nav item, so
+/// it never overlaps the root-view button (tag 9002) while the
+/// fallback is active. Only called from the v20 apply path; the
+/// controller path itself is untouched.
+- (void)removeSettingsEntryNavItemFromSettingsVC {
+    UIViewController *settingsVC = [self findSettingsViewController];
+    if (!settingsVC) return;
+    UINavigationItem *navItem = settingsVC.navigationItem;
+    NSMutableArray<UIBarButtonItem *> *kept = [NSMutableArray array];
+    BOOL removed = NO;
+    for (UIBarButtonItem *item in navItem.leftBarButtonItems) {
+        if ([item.title isEqualToString:@"x插件"]) { removed = YES; continue; }
+        [kept addObject:item];
+    }
+    if (removed) navItem.leftBarButtonItems = kept;
+}
+
+/// v20 OBSERVE phase — runs BEFORE refreshSettingsEntryButton in
+/// the same tick (1s timer + viewDidAppear swizzle). Counts
+/// consecutive polls where the Settings page was open (generic
+/// detection) but no "x插件" entry was in place at tick start.
+/// The normal paths re-add the nav-item button every poll, so
+/// only survival between polls proves it sticks.
+- (void)v20ObserveSettingsEntry {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self v20ObserveSettingsEntry]; });
+        return;
+    }
+    if (!self.enabled) return;
+    UIView *genericRoot = [self genericSettingsRootView];
+    if (!genericRoot) {
+        self.settingsEntryMissCount = 0;
+        return;
+    }
+    if ([self settingsEntryIsInPlace]) {
+        self.settingsEntryMissCount = 0;
+    } else {
+        self.settingsEntryMissCount += 1;
+    }
+}
+
+/// v20 APPLY phase — runs AFTER refreshSettingsEntryButton (and
+/// the other heartbeat guards) in the same tick. If the entry was
+/// missing at the start of two consecutive polls while Settings
+/// was open, the normal entries are being wiped by SwiftUI's
+/// nav-item rebuilds, so the root-view button takes over. Once
+/// it exists, the nav-item "x插件" is suppressed every tick so
+/// the two texts never overlap, and the button is kept on top of
+/// the Form. On a version where the normal entry sticks (beta1)
+/// the miss count never reaches 2, so this never fires.
+- (void)v20ApplySettingsEntryRootButton {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self v20ApplySettingsEntryRootButton]; });
+        return;
+    }
+    if (!self.enabled) return;
+    UIView *genericRoot = [self genericSettingsRootView];
+    if (!genericRoot) {
+        self.settingsEntryMissCount = 0;
+        [self removeStraySettingsEntryRootButtons];
+        return;
+    }
+    UIButton *rootButton = self.settingsRootEntryButton;
+    if (rootButton && rootButton.superview == genericRoot && [self isViewActuallyVisible:rootButton]) {
+        [self removeSettingsEntryNavItemFromSettingsVC];
+        [genericRoot bringSubviewToFront:rootButton];
+        return;
+    }
+    if (self.settingsEntryMissCount < 2) return;
+    // Sub-page guard: a visible back button means the user pushed
+    // into a sub-page — never add there.
+    UINavigationBar *frontBar = [self frontmostVisibleNavBarInView:genericRoot];
+    if (frontBar && frontBar.backItem) {
+        [self removeStraySettingsEntryRootButtons];
+        return;
+    }
+    [self removeSettingsEntryNavItemFromSettingsVC];
+    [self addSettingsEntryRootButtonToView:genericRoot];
 }
 
 /// Add the "x插件" button to the LEFT of the Settings page's nav
@@ -4055,6 +4406,8 @@ static void collectAccessibleElementsInView(UIView *view,
     // After the exchange, this selector holds the ORIGINAL
     // implementation — this call is NOT recursion at runtime.
     [self codaTweak_viewDidAppear:animated];
+    // v20 observe BEFORE the normal entry paths (see timer above).
+    [[CodaTweakManager sharedManager] v20ObserveSettingsEntry];
     [[CodaTweakManager sharedManager] refreshSettingsEntryButton];
     // v8: every page appearance also re-asserts scrollCollapse
     // (the new page's render can reset the minimize behaviour).
@@ -4068,6 +4421,8 @@ static void collectAccessibleElementsInView(UIView *view,
     [[CodaTweakManager sharedManager] handleOrientationIfChanged];
     [[CodaTweakManager sharedManager] maintainSafariBar];
     [[CodaTweakManager sharedManager] removeLeakedPluginBarIfNeeded];
+    // v20 apply AFTER the normal entry paths (see timer above).
+    [[CodaTweakManager sharedManager] v20ApplySettingsEntryRootButton];
 }
 
 /// v11: viewWillAppear swizzle — the dismissal-transition trigger.
