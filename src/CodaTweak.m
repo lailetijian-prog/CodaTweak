@@ -1,32 +1,77 @@
 //
 //  CodaTweak.m
-//  Safari-style bottom bar dylib for official Coda 0.1.6-beta1 (build 15).
+//  Safari-style bottom bar dylib for official Coda — v2.
 //
 //  Pure Objective-C + C. No Swift. No hook of SwiftUI structs.
+//  Design copied from the fork (yinfu) 0.1.6-beta2 (build 23) Safari bar:
+//  three separate floating glass elements — a round 推荐 button on the
+//  left, the mini-player capsule in the middle, a round 音乐库 button on
+//  the right — 13pt gaps, 27pt side margins, bottom edge 28pt above the
+//  physical screen bottom (safe-area bottom − 6pt on Face ID iPhones).
+//  Title + artist/album subtitle scroll (marquee) when too long.
+//  Swipe up on the capsule: haptic at the commit threshold, enter 探索
+//  on release, cancel if the finger slides back. Swipe left/right:
+//  next/previous track with an Apple Music-style slide transition.
+//  Tap the capsule: open Now Playing (best-effort, see below).
+//
 //  Strategy (see ../ANALYSIS.md):
 //   - Hide the native UITabBarController tab bar (iOS 26 public API).
 //   - Hide the mini-player bottom accessory by moving it off-screen
 //     (transform, not hidden=YES, so the accessibility fallback can still
 //     reach it); if it cannot be located, cover it with a frosted mask.
-//   - Overlay our own UIKit frosted-glass capsule on the app window.
-//   - Playback control: call PlayerService Swift methods by hard-coded
-//     Mach-O address (build 15 ONLY, version-gated), main thread only.
+//   - Overlay our own UIKit glass elements on the app window.
+//   - Playback control: call PlayerService Swift methods by address,
+//     main thread only. The addresses are resolved at runtime from the
+//     main binary's own symbol table (see "RUNTIME ADAPTATION" below).
 //     Fallback: accessibilityActivate() on the mini-player buttons.
-//   - Three styles from UserDefaults key "settings.bottomBarStyle":
-//     original / scrollCollapse / safari (default safari).
-//     v1 implements safari + original; scrollCollapse behaves like
-//     original for now (second batch).
 //
-//  SAFETY: this dylib must ONLY activate inside official Coda build 15.
-//  The constructor checks CFBundleIdentifier == wow.caicai.coda AND
-//  CFBundleVersion == "15" before doing anything. On any other app or
-//  build it stays inert.
+//  WHY v1 HAD NO EFFECT (confirmed 2026-12-09):
+//  v1 gated EVERYTHING on CFBundleVersion == "15" (official Coda
+//  0.1.6-beta1 build 15). The user actually injected v1 into official
+//  Coda 0.1.5, whose build number is not 15, so the constructor returned
+//  before registering any observer: the dylib was completely inert —
+//  no capsule, no tab-bar hiding, nothing. The PlayerService addresses
+//  in v1 were also taken from the build-15 binary and would have been
+//  wrong for 0.1.5 anyway.
+//
+//  RUNTIME ADAPTATION (v2) — NO VERSION GATE:
+//  There is no CFBundleVersion gate any more. The UI is gated ONLY on
+//  the bundle ID (wow.caicai.coda) and uses public APIs only, so it
+//  works in any Coda build. Injecting into a build that already has
+//  the Safari bar (e.g. the yinfu fork) will show TWO sets of bars on
+//  top of each other — the plugin is meant for official Coda, which
+//  has no Safari bar of its own.
+//  Playback addresses are resolved at runtime, in this order:
+//   1. Look up the four PlayerService symbols in the running binary's
+//      own Mach-O symbol table (LC_SYMTAB; the binary is not stripped,
+//      so the Swift symbol names are present). The found vmaddr + slide
+//      is that build's own correct address — this is what makes the
+//      plugin adapt to other builds instead of crashing on a wrong
+//      hard-coded address.
+//   2. If the lookup fails AND the running build really is build 15
+//      (CFBundleVersion == "15"), fall back to the build-15 hard-coded
+//      addresses below (verified from the build-15 symtab). This check
+//      is only a condition on whether THIS set of addresses may be
+//      used — it is NOT a gate on the plugin: the UI works regardless.
+//   3. If neither works, playback uses the accessibility fallback
+//      only. The build-15 addresses are NEVER called on any other
+//      build — calling a wrong build's address would crash.
+//  As long as a future build (e.g. beta2/beta3) keeps the same
+//  PlayerService symbol names, the same tab-bar structure and its
+//  symbol table, this dylib should work on it directly, no rebuild
+//  needed.
+//  TARGET: official Coda 0.1.6-beta1 (build 15). The target IPA's main
+//  binary SHA-256 matches the binary the addresses were derived from,
+//  so the build-15 fallback addresses are valid here.
 //
 
 #import <UIKit/UIKit.h>
 #import <MediaPlayer/MediaPlayer.h>
 #import <mach-o/dyld.h>
+#import <mach-o/loader.h>
+#import <mach-o/nlist.h>
 #import <objc/message.h>
+#import <string.h>
 
 // NOTE: setTabBarHidden:animated: / isTabBarHidden are iOS 26 APIs, so they
 // must NOT be referenced at compile time (this dylib is built against an
@@ -37,63 +82,244 @@
 #pragma mark - Constants
 
 static NSString * const kCodaBundleID = @"wow.caicai.coda";
-static NSString * const kCodaBundleVersion = @"15"; // CFBundleVersion (build number)
+
+// TARGET BUILD: official Coda 0.1.6-beta1, CFBundleVersion 15.
+// kCodaBundleVersion is NOT a gate any more — it is only the condition
+// for using the build-15 hard-coded fallback addresses below. The UI
+// runs in any Coda build; the fallback addresses may only be used when
+// the running build really is build 15.
+static NSString * const kCodaBundleVersion = @"15";
+
 static NSString * const kStyleDefaultsKey = @"settings.bottomBarStyle";
 static NSString * const kStyleOriginal = @"original";
 static NSString * const kStyleScrollCollapse = @"scrollCollapse";
 static NSString * const kStyleSafari = @"safari";
 
-// VM addresses in the official Coda 0.1.6-beta1 (build 15) binary,
-// image base 0x100000000. Verified from the Mach-O symtab (see ANALYSIS.md).
-// ONLY valid for build 15 — hence the version gate above.
-//
-// IMPORTANT (correction to ANALYSIS.md §2.3): the symbol
-//   _$s8CodaCore13PlayerServiceC6shared_Wz  (0x100e1e558)
-// is the swift_once TOKEN in __DATA — it is DATA, not a function, and must
-// NEVER be called. The singleton instance pointer lives in the global
-// storage  _$s8CodaCore13PlayerServiceC6sharedACvpZ  (0x100ea6850, __DATA).
-// We READ the pointer from there (nil if not initialised yet). The app
-// initialises PlayerService at launch, so by the time we run it is set.
+// PlayerService symbol names, looked up at runtime in the running
+// binary's own symbol table (LC_SYMTAB). These are stable Swift
+// manglings, so the same names work across builds. advanceToNext is a
+// file-private method, so its mangled name carries a per-file hash
+// (33_7AEF89B230C34051CD2694A802FE7833LL); it is matched by pattern
+// instead of by exact name, so a changed hash in another build still
+// resolves. (The supposed `shared` accessor 0x100e1e558 must NEVER be
+// called: it is a swift_once TOKEN in __DATA, not a function.)
+static const char * const kPlayerServiceSharedSymbol = "_$s8CodaCore13PlayerServiceC6sharedACvpZ";
+static const char * const kPlayerServiceToggleSymbol = "_$s8CodaCore13PlayerServiceC15togglePlayPauseyyF";
+static const char * const kPlayerServicePreviousSymbol = "_$s8CodaCore13PlayerServiceC8previousyyF";
+static const char * const kPlayerServiceNextPrefix = "_$s8CodaCore13PlayerServiceC";
+static const char * const kPlayerServiceNextContains = "advanceToNext";
+static const char * const kPlayerServiceNextSuffix = "13userInitiatedySb_tF";
+
+// Build-15 fallback VM addresses (image base 0x100000000), verified
+// from the Mach-O symtab and disassembly (see ANALYSIS.md). ONLY valid
+// for official 0.1.6-beta1 build 15 — they are used ONLY when the
+// runtime symbol lookup fails AND CFBundleVersion == "15". NEVER
+// call them on any other build: the addresses differ per build and
+// calling a wrong one crashes.
 static const uintptr_t kPlayerServiceStorageVMAddr = 0x100ea6850ULL; // ACvpZ
 static const uintptr_t kPlayerTogglePlayPauseVMAddr = 0x1004b156cULL;
 static const uintptr_t kPlayerPreviousVMAddr       = 0x1004b1fa0ULL;
 static const uintptr_t kPlayerAdvanceNextVMAddr    = 0x1004c271cULL; // advanceToNext(userInitiated:)
 
-static const CGFloat kCapsuleHeight = 52.0;
-static const CGFloat kCapsuleSideMargin = 12.0;
-static const CGFloat kCapsuleBottomMargin = 6.0;
+// Geometry, measured from Apple Music's collapsed bar (beta2, build 23).
+static const CGFloat kBarHeight = 49.0;          // middle capsule height
+static const CGFloat kSideButtonDiameter = 49.0; // round side buttons
+static const CGFloat kSideButtonIconSize = 20.0;
+static const CGFloat kBarElementGap = 13.0;      // gap between the 3 elements
+static const CGFloat kBarHorizontalMargin = 27.0; // side margins
+static const CGFloat kBarBottomGap = -6.0;       // vs safe-area bottom edge
+static const CGFloat kBarBottomMin = 8.0;        // never closer to the physical bottom
+static const CGFloat kCoverSize = 30.0;
+static const CGFloat kSwipeCommitDistance = 28.0; // swipe-up / horizontal commit threshold
+static const CGFloat kSwipePredictedDistance = 72.0;
+static const CGFloat kDragLiftFactor = 0.35;     // pill follows the finger
+static const CGFloat kDragLiftMax = 20.0;
+static const CGFloat kMarqueeSpeed = 30.0;       // pt per second
 
-#pragma mark - PlayerService bridge (direct-address Swift calls)
+#pragma mark - PlayerService bridge (runtime-resolved addresses)
 
 typedef void (*CodaPlayerVoidFn)(id);
 typedef void (*CodaPlayerBoolFn)(id, BOOL);
 
-static uintptr_t CodaImageSlide(void) {
-    return (uintptr_t)_dyld_get_image_vmaddr_slide(0);
+/// Resolved runtime addresses (vmaddr + slide). 0 = not resolved.
+static uintptr_t gPlayerStorageAddr = 0;
+static uintptr_t gPlayerToggleAddr = 0;
+static uintptr_t gPlayerPreviousAddr = 0;
+static uintptr_t gPlayerAdvanceNextAddr = 0;
+static BOOL gPlayerAddressesResolved = NO;
+static BOOL gDirectPlaybackAvailable = NO;
+
+/// Convert a Mach-O file offset to a pointer into the mapped image:
+/// find the segment whose file range contains the offset and translate
+/// through its vmaddr (+ slide). The symbol/string tables live in
+/// __LINKEDIT, which is mapped read-only when the image is loaded.
+static const void *CodaMachOFileOffsetToPointer(const struct mach_header_64 *header,
+                                                uint32_t fileoff,
+                                                uintptr_t slide) {
+    uintptr_t cursor = (uintptr_t)(header + 1);
+    for (uint32_t i = 0; i < header->ncmds; i++) {
+        struct load_command *lc = (struct load_command *)cursor;
+        if (lc->cmd == LC_SEGMENT_64) {
+            struct segment_command_64 *seg = (struct segment_command_64 *)lc;
+            if (fileoff >= seg->fileoff && fileoff < seg->fileoff + seg->filesize) {
+                return (const void *)(seg->vmaddr + (fileoff - seg->fileoff) + slide);
+            }
+        }
+        cursor += lc->cmdsize;
+    }
+    return NULL;
+}
+
+/// Fetch the main executable's symbol table. Returns NO if the binary
+/// is stripped (no LC_SYMTAB) or the tables cannot be mapped.
+static BOOL CodaMainBinarySymtab(const struct nlist_64 **outSymbols,
+                                 const char **outStrings,
+                                 uint32_t *outCount,
+                                 uint32_t *outStrsize,
+                                 uintptr_t *outSlide) {
+    const struct mach_header_64 *header = (const struct mach_header_64 *)_dyld_get_image_header(0);
+    if (!header || header->magic != MH_MAGIC_64) return NO;
+    uintptr_t slide = (uintptr_t)_dyld_get_image_vmaddr_slide(0);
+    uintptr_t cursor = (uintptr_t)(header + 1);
+    struct symtab_command *symtab = NULL;
+    for (uint32_t i = 0; i < header->ncmds; i++) {
+        struct load_command *lc = (struct load_command *)cursor;
+        if (lc->cmd == LC_SYMTAB) { symtab = (struct symtab_command *)lc; break; }
+        cursor += lc->cmdsize;
+    }
+    if (!symtab || symtab->nsyms == 0) return NO;
+    const struct nlist_64 *symbols = CodaMachOFileOffsetToPointer(header, symtab->symoff, slide);
+    const char *strings = CodaMachOFileOffsetToPointer(header, symtab->stroff, slide);
+    if (!symbols || !strings) return NO;
+    *outSymbols = symbols;
+    *outStrings = strings;
+    *outCount = symtab->nsyms;
+    *outStrsize = symtab->strsize;
+    *outSlide = slide;
+    return YES;
+}
+
+static BOOL CodaStringEndsWith(const char *str, const char *suffix) {
+    size_t strLen = strlen(str);
+    size_t suffixLen = strlen(suffix);
+    if (suffixLen > strLen) return NO;
+    return strcmp(str + (strLen - suffixLen), suffix) == 0;
+}
+
+/// Look up one symbol by exact name in the main executable's symbol
+/// table (LC_SYMTAB). Returns the runtime address (vmaddr + slide),
+/// or 0 if the binary is stripped or the symbol is absent. Each symbol
+/// appears twice in the table (a plain N_SECT entry and an external
+/// entry with the same address); the first defined match wins.
+static uintptr_t CodaLookupSymbolInMainBinary(const char *name) {
+    const struct nlist_64 *symbols = NULL;
+    const char *strings = NULL;
+    uint32_t count = 0, strsize = 0;
+    uintptr_t slide = 0;
+    if (!CodaMainBinarySymtab(&symbols, &strings, &count, &strsize, &slide)) return 0;
+    size_t nameLen = strlen(name);
+    for (uint32_t i = 0; i < count; i++) {
+        const struct nlist_64 *nl = &symbols[i];
+        if (nl->n_strx == 0 || nl->n_strx >= strsize) continue;
+        if (nl->n_value == 0 || nl->n_sect == 0) continue; // undefined / absolute
+        const char *symName = strings + nl->n_strx;
+        if (strncmp(symName, name, nameLen) == 0 && symName[nameLen] == '\0') {
+            return (uintptr_t)nl->n_value + slide;
+        }
+    }
+    return 0;
+}
+
+/// advanceToNext is file-private, so its mangled name carries a
+/// per-file hash that may change between builds. Match it by shape
+/// instead: a PlayerService symbol containing advanceToNext, ending
+/// with the userInitiated: signature, and not a closure (no "acfU").
+static uintptr_t CodaLookupAdvanceToNextInMainBinary(void) {
+    const struct nlist_64 *symbols = NULL;
+    const char *strings = NULL;
+    uint32_t count = 0, strsize = 0;
+    uintptr_t slide = 0;
+    if (!CodaMainBinarySymtab(&symbols, &strings, &count, &strsize, &slide)) return 0;
+    size_t prefixLen = strlen(kPlayerServiceNextPrefix);
+    for (uint32_t i = 0; i < count; i++) {
+        const struct nlist_64 *nl = &symbols[i];
+        if (nl->n_strx == 0 || nl->n_strx >= strsize) continue;
+        if (nl->n_value == 0 || nl->n_sect == 0) continue;
+        const char *symName = strings + nl->n_strx;
+        if (strncmp(symName, kPlayerServiceNextPrefix, prefixLen) != 0) continue;
+        if (strstr(symName, kPlayerServiceNextContains) == NULL) continue;
+        if (!CodaStringEndsWith(symName, kPlayerServiceNextSuffix)) continue;
+        if (strstr(symName, "acfU") != NULL) continue; // closure, not the method
+        return (uintptr_t)nl->n_value + slide;
+    }
+    return 0;
+}
+
+/// Resolve the four PlayerService addresses, once, in this order:
+///  1. Runtime symbol-table lookup (adapts to any build).
+///  2. Build-15 hard-coded addresses — ONLY when the running build
+///     really is build 15 (CFBundleVersion == "15"). This is a
+///     condition on this address set, not a gate on the plugin.
+///  3. Otherwise direct playback is unavailable and the caller must
+///     use the accessibility fallback. The build-15 addresses are
+///     NEVER used on any other build (calling a wrong address crashes).
+/// Safe to call on any thread; the result is cached. All actual calls
+/// happen on the main thread (PlayerService is @MainActor).
+static BOOL CodaResolvePlayerAddresses(void) {
+    if (gPlayerAddressesResolved) return gDirectPlaybackAvailable;
+    gPlayerAddressesResolved = YES;
+    uintptr_t storage = CodaLookupSymbolInMainBinary(kPlayerServiceSharedSymbol);
+    uintptr_t toggle = CodaLookupSymbolInMainBinary(kPlayerServiceToggleSymbol);
+    uintptr_t prev = CodaLookupSymbolInMainBinary(kPlayerServicePreviousSymbol);
+    uintptr_t next = CodaLookupAdvanceToNextInMainBinary();
+    if (storage && toggle && prev && next) {
+        gPlayerStorageAddr = storage;
+        gPlayerToggleAddr = toggle;
+        gPlayerPreviousAddr = prev;
+        gPlayerAdvanceNextAddr = next;
+        gDirectPlaybackAvailable = YES;
+        return YES;
+    }
+    NSString *version = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"];
+    if ([version isEqualToString:kCodaBundleVersion] &&
+        kPlayerServiceStorageVMAddr != 0 &&
+        kPlayerTogglePlayPauseVMAddr != 0 &&
+        kPlayerPreviousVMAddr != 0 &&
+        kPlayerAdvanceNextVMAddr != 0) {
+        uintptr_t slide = (uintptr_t)_dyld_get_image_vmaddr_slide(0);
+        gPlayerStorageAddr = kPlayerServiceStorageVMAddr + slide;
+        gPlayerToggleAddr = kPlayerTogglePlayPauseVMAddr + slide;
+        gPlayerPreviousAddr = kPlayerPreviousVMAddr + slide;
+        gPlayerAdvanceNextAddr = kPlayerAdvanceNextVMAddr + slide;
+        gDirectPlaybackAvailable = YES;
+        return YES;
+    }
+    return NO;
 }
 
 /// Read the PlayerService.shared instance from its global storage.
-/// Returns nil if the singleton has not been initialised yet.
+/// Returns nil if the singleton has not been initialised yet, or if the
+/// storage address is not known for this build.
 static id CodaPlayerServiceInstance(void) {
-    uintptr_t addr = kPlayerServiceStorageVMAddr + CodaImageSlide();
+    if (gPlayerStorageAddr == 0) return nil;
     // Read the stored pointer as a plain void* and bridge it to id:
     // casting an integer straight to `id *` is disallowed under ARC
     // (it would imply a __strong reference the compiler cannot manage).
-    void *raw = *(void **)addr;
+    void *raw = *(void **)gPlayerStorageAddr;
     if (!raw) return nil;
     return (__bridge id)raw;
 }
 
-static void CodaPlayerCallVoid(uintptr_t vmaddr, id svc) {
-    if (!svc) return;
-    CodaPlayerVoidFn fn = (CodaPlayerVoidFn)(vmaddr + CodaImageSlide());
+static void CodaPlayerCallVoid(uintptr_t runtimeAddr, id svc) {
+    if (!svc || runtimeAddr == 0) return;
+    CodaPlayerVoidFn fn = (CodaPlayerVoidFn)runtimeAddr;
     if (!fn) return;
     fn(svc);
 }
 
-static void CodaPlayerCallBool(uintptr_t vmaddr, id svc, BOOL arg) {
-    if (!svc) return;
-    CodaPlayerBoolFn fn = (CodaPlayerBoolFn)(vmaddr + CodaImageSlide());
+static void CodaPlayerCallBool(uintptr_t runtimeAddr, id svc, BOOL arg) {
+    if (!svc || runtimeAddr == 0) return;
+    CodaPlayerBoolFn fn = (CodaPlayerBoolFn)runtimeAddr;
     if (!fn) return;
     fn(svc, arg);
 }
@@ -120,23 +346,223 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     return NO;
 }
 
+#pragma mark - Passthrough container
+
+/// A container that only claims touches landing on one of its subviews;
+/// touches in the gaps pass through to the app underneath. Used for the
+/// full-screen host and for the bar row, so the glass elements do not
+/// swallow taps on the content behind them.
+@interface CodaPassthroughView : UIView
+@end
+
+@implementation CodaPassthroughView
+
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *hit = [super hitTest:point withEvent:event];
+    if (hit == self) return nil;
+    return hit;
+}
+
+@end
+
+#pragma mark - Marquee label
+
+/// A single-line label that scrolls horizontally (marquee) when its text
+/// is too long for the available width, and stays still when it fits.
+/// Mirrors the fork's MarqueeText: ~30pt/s, 1s pause at each end, restart
+/// on text/width change. Never scrolls with Reduce Motion on.
+@interface CodaMarqueeLabel : UIView
+
+@property (nonatomic, copy) NSString *text;
+@property (nonatomic, strong) UIFont *font;
+@property (nonatomic, strong) UIColor *textColor;
+@property (nonatomic, assign) CGFloat availableWidth;
+
+- (instancetype)initWithFont:(UIFont *)font textColor:(UIColor *)color;
+
+@end
+
+@implementation CodaMarqueeLabel {
+    UILabel *_label;
+    NSInteger _scrollGeneration;
+    BOOL _scrolling;
+}
+
+- (instancetype)initWithFont:(UIFont *)font textColor:(UIColor *)color {
+    self = [super initWithFrame:CGRectZero];
+    if (!self) return nil;
+    self.clipsToBounds = YES;
+    self.font = font;
+    self.textColor = color;
+    _label = [[UILabel alloc] init];
+    _label.font = font;
+    _label.textColor = color;
+    _label.numberOfLines = 1;
+    [self addSubview:_label];
+    return self;
+}
+
+- (void)setText:(NSString *)text {
+    if ([_text isEqualToString:text]) return;
+    _text = [text copy];
+    _label.text = _text;
+    [self setNeedsLayout];
+    [self restartScroll];
+}
+
+- (void)setFont:(UIFont *)font {
+    _font = font;
+    _label.font = font;
+    [self setNeedsLayout];
+    [self restartScroll];
+}
+
+- (void)setTextColor:(UIColor *)textColor {
+    _textColor = textColor;
+    _label.textColor = textColor;
+}
+
+- (void)setAvailableWidth:(CGFloat)availableWidth {
+    if (fabs(_availableWidth - availableWidth) < 0.5) return;
+    _availableWidth = availableWidth;
+    [self setNeedsLayout];
+    [self restartScroll];
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat w = self.bounds.size.width;
+    if (w > 0 && fabs(w - _availableWidth) > 0.5) {
+        _availableWidth = w;
+        [self restartScroll];
+    }
+    // Keep the label vertically centred; its x is driven by the scroll.
+    CGSize size = [_label sizeThatFits:CGSizeMake(CGFLOAT_MAX, self.bounds.size.height)];
+    CGRect f = _label.frame;
+    f.origin.y = (self.bounds.size.height - size.height) / 2.0;
+    f.size = size;
+    if (!_scrolling) f.origin.x = 0;
+    _label.frame = f;
+}
+
+- (CGFloat)textWidth {
+    return [_label sizeThatFits:CGSizeMake(CGFLOAT_MAX, self.bounds.size.height)].width;
+}
+
+- (BOOL)needsScroll {
+    if (UIAccessibilityIsReduceMotionEnabled()) return NO;
+    return _availableWidth > 0 && [self textWidth] > _availableWidth + 1.0;
+}
+
+- (void)restartScroll {
+    _scrollGeneration++;
+    _scrolling = NO;
+    _label.frame = CGRectMake(0, _label.frame.origin.y,
+                              _label.frame.size.width, _label.frame.size.height);
+    if (![self needsScroll]) return;
+    _scrolling = YES;
+    NSInteger generation = _scrollGeneration;
+    [self scheduleScrollStep:generation];
+}
+
+/// Pause 1s, scroll to the end, pause 1s, scroll back, repeat.
+- (void)scheduleScrollStep:(NSInteger)generation {
+    if (generation != _scrollGeneration) return;
+    CGFloat overflow = [self textWidth] - _availableWidth;
+    if (overflow <= 0) { _scrolling = NO; return; }
+    NSTimeInterval duration = MAX(2.0, overflow / kMarqueeSpeed);
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || generation != strongSelf->_scrollGeneration) return;
+        [UIView animateWithDuration:duration delay:0 options:UIViewAnimationOptionCurveLinear animations:^{
+            CGRect f = strongSelf->_label.frame;
+            f.origin.x = -overflow;
+            strongSelf->_label.frame = f;
+        } completion:^(BOOL finished) {
+            __strong typeof(weakSelf) s2 = weakSelf;
+            if (!s2 || !finished || generation != s2->_scrollGeneration) return;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) s3 = weakSelf;
+                if (!s3 || generation != s3->_scrollGeneration) return;
+                [UIView animateWithDuration:duration delay:0 options:UIViewAnimationOptionCurveLinear animations:^{
+                    CGRect f = s3->_label.frame;
+                    f.origin.x = 0;
+                    s3->_label.frame = f;
+                } completion:^(BOOL finished2) {
+                    __strong typeof(weakSelf) s4 = weakSelf;
+                    if (!s4 || !finished2 || generation != s4->_scrollGeneration) return;
+                    [s4 scheduleScrollStep:generation];
+                }];
+            });
+        }];
+    });
+}
+
+- (void)removeFromSuperview {
+    _scrollGeneration++;
+    _scrolling = NO;
+    [super removeFromSuperview];
+}
+
+@end
+
+#pragma mark - Bar host view
+
+/// Full-screen host. Its layoutSubviews keeps the row's bottom offset in
+/// sync with the window safe area (rotation, etc.): the row's bottom edge
+/// sits max(safeArea.bottom − 6, 8)pt above the physical screen bottom,
+/// i.e. 28pt above the bottom on Face ID iPhones, like Apple Music's
+/// collapsed bar. Touches outside the row pass through to the app.
+@interface CodaBarHostView : CodaPassthroughView
+@property (nonatomic, weak) UIView *barRow;
+@property (nonatomic, strong) NSLayoutConstraint *barRowBottomConstraint;
+@end
+
+@implementation CodaBarHostView
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    UIWindow *window = self.window;
+    if (!window || !self.barRowBottomConstraint) return;
+    CGFloat safeBottom = window.safeAreaInsets.bottom;
+    CGFloat gap = MAX(safeBottom + kBarBottomGap, kBarBottomMin);
+    self.barRowBottomConstraint.constant = -gap;
+}
+
+@end
+
 #pragma mark - CodaTweakManager
 
-@interface CodaTweakManager : NSObject
+@interface CodaTweakManager : NSObject <UIGestureRecognizerDelegate>
 
-@property (nonatomic, assign) BOOL enabled; // version gate passed
+@property (nonatomic, assign) BOOL enabled; // bundle ID matches (UI gate)
+@property (nonatomic, assign) BOOL directPlaybackAvailable; // runtime-resolved PlayerService addresses available
 @property (nonatomic, weak) UITabBarController *tabBarController;
-@property (nonatomic, strong) UIView *capsule;            // Safari capsule (UIVisualEffectView)
+@property (nonatomic, strong) CodaPassthroughView *barHost; // full-screen host
+@property (nonatomic, strong) UIView *barRow;               // the 3-element row
+@property (nonatomic, strong) NSLayoutConstraint *barRowBottomConstraint;
 @property (nonatomic, strong) UIVisualEffectView *maskView; // frosted fallback mask
-@property (nonatomic, weak) UIView *accessoryView;        // located mini-player accessory (if found)
+@property (nonatomic, weak) UIView *accessoryView;          // located mini-player accessory
 @property (nonatomic, copy) NSString *currentStyle;
 @property (nonatomic, strong) NSTimer *nowPlayingTimer;
+@property (nonatomic, strong) NSTimer *installRetryTimer;
+@property (nonatomic, assign) NSInteger installRetryCount;
 
-@property (nonatomic, weak) UILabel *capsuleTitleLabel;
-@property (nonatomic, weak) UIImageView *capsuleCoverView;
-@property (nonatomic, weak) UIButton *capsulePlayPauseButton;
-@property (nonatomic, weak) UIButton *capsuleHomeButton;
-@property (nonatomic, weak) UIButton *capsuleLibraryButton;
+@property (nonatomic, weak) UIButton *homeButton;
+@property (nonatomic, weak) UIButton *libraryButton;
+@property (nonatomic, weak) UIVisualEffectView *middleCapsule;
+@property (nonatomic, weak) UIView *miniContent;
+@property (nonatomic, weak) UIImageView *coverView;
+@property (nonatomic, weak) CodaMarqueeLabel *titleMarquee;
+@property (nonatomic, weak) CodaMarqueeLabel *subtitleMarquee;
+@property (nonatomic, weak) UIButton *playPauseButton;
+@property (nonatomic, copy) NSString *lastTrackTitle;
+@property (nonatomic, assign) BOOL swipeUpHapticFired;
+@property (nonatomic, assign) BOOL slideNext; // pending slide direction: YES = next
+@property (nonatomic, assign) BOOL slidePending;
 
 + (instancetype)sharedManager;
 - (void)installIfNeeded;
@@ -156,15 +582,23 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     return manager;
 }
 
-#pragma mark - Version gate
+#pragma mark - Gates
 
+/// UI gate: only the bundle ID. The UI uses public APIs only, so it is
+/// safe in any Coda build — this is the v1 fix: v1 also required the
+/// build version here, which made it completely inert in 0.1.5.
 - (BOOL)checkTargetApp {
     NSBundle *main = [NSBundle mainBundle];
-    NSString *bundleID = [main bundleIdentifier];
-    NSString *version = [main objectForInfoDictionaryKey:@"CFBundleVersion"];
-    if (![bundleID isEqualToString:kCodaBundleID]) return NO;
-    if (![version isEqualToString:kCodaBundleVersion]) return NO;
-    return YES;
+    return [[main bundleIdentifier] isEqualToString:kCodaBundleID];
+}
+
+/// Direct-address playback: resolved at runtime from the running
+/// binary's own symbol table, with the build-15 hard-coded addresses
+/// as a fallback that is only usable when the build really is build 15.
+/// There is no version gate here — if resolution fails, this is NO
+/// and playback uses the accessibility fallback (the UI still works).
+- (BOOL)checkDirectPlayback {
+    return CodaResolvePlayerAddresses();
 }
 
 #pragma mark - Finding the tab bar controller
@@ -198,6 +632,27 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 
 #pragma mark - Install
 
+/// Retries until the tab bar controller shows up. v1 only tried on
+/// notifications plus one delayed call; if the app set up its root view
+/// controller late, v1 could miss it entirely and never install.
+- (void)startInstallRetryTimer {
+    if (self.installRetryTimer) return;
+    self.installRetryCount = 0;
+    __weak typeof(self) weakSelf = self;
+    self.installRetryTimer = [NSTimer scheduledTimerWithTimeInterval:1.0
+                                                              repeats:YES
+                                                                block:^(NSTimer *timer) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) { [timer invalidate]; return; }
+        strongSelf.installRetryCount++;
+        [strongSelf installIfNeeded];
+        if (strongSelf.tabBarController || strongSelf.installRetryCount >= 15) {
+            [timer invalidate];
+            strongSelf.installRetryTimer = nil;
+        }
+    }];
+}
+
 - (void)installIfNeeded {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self installIfNeeded]; });
@@ -211,7 +666,7 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     if (key.rootViewController) {
         tabs = [[self class] tabBarControllerIn:key.rootViewController];
     }
-    if (!tabs) return; // not ready yet; a later activation will retry
+    if (!tabs) return; // not ready yet; the retry timer / next activation retries
     self.tabBarController = tabs;
 
     [self applyCurrentStyle];
@@ -240,14 +695,14 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     if ([style isEqualToString:kStyleSafari]) {
         [self applySafariStyle];
     } else {
-        // original + scrollCollapse (v1): restore the stock bottom bar.
-        // scrollCollapse is implemented in a second batch; until then it
-        // behaves like original (do nothing) rather than crashing.
+        // original + scrollCollapse (v2): restore the stock bottom bar.
+        // scrollCollapse is a second batch; until then it behaves like
+        // original (do nothing) rather than crashing.
         [self restoreStockBar];
     }
 }
 
-#pragma mark - Stock bar restore (original / scrollCollapse v1)
+#pragma mark - Stock bar restore (original / scrollCollapse v2)
 
 - (void)restoreStockBar {
     UITabBarController *tabs = self.tabBarController;
@@ -263,8 +718,9 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     // Remove our overlays.
     [self.maskView removeFromSuperview];
     self.maskView = nil;
-    [self.capsule removeFromSuperview];
-    self.capsule = nil;
+    [self.barHost removeFromSuperview];
+    self.barHost = nil;
+    self.barRow = nil;
     [self stopNowPlayingTimer];
 }
 
@@ -280,10 +736,10 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     // 2. Hide the mini-player bottom accessory.
     [self hideAccessory];
 
-    // 3. Show our capsule.
-    [self showCapsule];
+    // 3. Show our three elements.
+    [self showBarRow];
 
-    // 4. Keep its Now Playing display fresh.
+    // 4. Keep the Now Playing display fresh.
     [self startNowPlayingTimer];
     [self refreshNowPlaying];
 }
@@ -365,6 +821,8 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
             [[UIVisualEffectView alloc] initWithEffect:
                 [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
         mask.translatesAutoresizingMaskIntoConstraints = NO;
+        // The mask is only a visual cover; it must not eat touches.
+        mask.userInteractionEnabled = NO;
         self.maskView = mask;
     }
     UIVisualEffectView *mask = self.maskView;
@@ -377,112 +835,150 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
             [mask.heightAnchor constraintEqualToConstant:120.0],
         ]];
     }
-    // Keep the mask below the capsule.
-    if (self.capsule) [window bringSubviewToFront:self.capsule];
+    // Keep the mask below the bar.
+    if (self.barHost) [window bringSubviewToFront:self.barHost];
 }
 
-#pragma mark - Capsule
+#pragma mark - Bar row (three separate elements, beta2 design)
 
-- (void)showCapsule {
+- (void)showBarRow {
     UIWindow *window = [self hostWindow];
     if (!window) return;
-    if (!self.capsule) {
-        self.capsule = [self buildCapsule];
-    }
-    UIView *capsule = self.capsule;
-    if (capsule.superview != window) {
-        [window addSubview:capsule];
+    if (!self.barHost) {
+        CodaBarHostView *host = [[CodaBarHostView alloc] init];
+        host.translatesAutoresizingMaskIntoConstraints = NO;
+        self.barHost = host;
+
+        UIView *row = [[CodaPassthroughView alloc] init];
+        row.translatesAutoresizingMaskIntoConstraints = NO;
+        [host addSubview:row];
+        self.barRow = row;
+        host.barRow = row;
+
+        // Left: round 推荐 button. Middle: player capsule. Right: round 音乐库.
+        UIView *home = [self circleButtonWithImageName:@"house"
+                                         fallbackName:nil
+                                               action:@selector(homeButtonTapped:)];
+        self.homeButton = (UIButton *)[home viewWithTag:1001];
+        UIView *middle = [self buildMiddleCapsule];
+        UIView *library = [self circleButtonWithImageName:@"coda.library.stack"
+                                            fallbackName:@"square.stack"
+                                                  action:@selector(libraryButtonTapped:)];
+        self.libraryButton = (UIButton *)[library viewWithTag:1001];
+
+        [row addSubview:home];
+        [row addSubview:middle];
+        [row addSubview:library];
+
+        self.barRowBottomConstraint = [row.bottomAnchor constraintEqualToAnchor:host.bottomAnchor constant:-8];
+        host.barRowBottomConstraint = self.barRowBottomConstraint;
         [NSLayoutConstraint activateConstraints:@[
-            [capsule.leadingAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.leadingAnchor
-                                                 constant:kCapsuleSideMargin],
-            [capsule.trailingAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.trailingAnchor
-                                                  constant:-kCapsuleSideMargin],
-            [capsule.bottomAnchor constraintEqualToAnchor:window.safeAreaLayoutGuide.bottomAnchor
-                                                constant:-kCapsuleBottomMargin],
-            [capsule.heightAnchor constraintEqualToConstant:kCapsuleHeight],
+            [row.leadingAnchor constraintEqualToAnchor:host.leadingAnchor constant:kBarHorizontalMargin],
+            [row.trailingAnchor constraintEqualToAnchor:host.trailingAnchor constant:-kBarHorizontalMargin],
+            self.barRowBottomConstraint,
+            [row.heightAnchor constraintEqualToConstant:kBarHeight],
+
+            [home.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
+            [home.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+            [home.widthAnchor constraintEqualToConstant:kSideButtonDiameter],
+            [home.heightAnchor constraintEqualToConstant:kSideButtonDiameter],
+
+            [middle.leadingAnchor constraintEqualToAnchor:home.trailingAnchor constant:kBarElementGap],
+            [middle.trailingAnchor constraintEqualToAnchor:library.leadingAnchor constant:-kBarElementGap],
+            [middle.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+            [middle.heightAnchor constraintEqualToConstant:kBarHeight],
+
+            [library.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
+            [library.centerYAnchor constraintEqualToAnchor:row.centerYAnchor],
+            [library.widthAnchor constraintEqualToConstant:kSideButtonDiameter],
+            [library.heightAnchor constraintEqualToConstant:kSideButtonDiameter],
         ]];
     }
+    if (self.barHost.superview != window) {
+        [window addSubview:self.barHost];
+        [NSLayoutConstraint activateConstraints:@[
+            [self.barHost.leadingAnchor constraintEqualToAnchor:window.leadingAnchor],
+            [self.barHost.trailingAnchor constraintEqualToAnchor:window.trailingAnchor],
+            [self.barHost.topAnchor constraintEqualToAnchor:window.topAnchor],
+            [self.barHost.bottomAnchor constraintEqualToAnchor:window.bottomAnchor],
+        ]];
+        [self.barHost setNeedsLayout];
+        [self.barHost layoutIfNeeded];
+    }
     [self refreshTabButtons];
-    [self refreshCapsuleVisibility];
+    [self refreshBarVisibility];
 }
 
-/// Build the frosted-glass capsule: left 推荐, middle mini player
-/// (cover + title + play/pause), right 音乐库.
-- (UIView *)buildCapsule {
+/// A round glass button (49pt, icon only, no label), like Apple Music's
+/// collapsed bar. Tries the app's own symbol first, then the fallback.
+- (UIView *)circleButtonWithImageName:(NSString *)imageName
+                        fallbackName:(NSString *)fallbackName
+                              action:(SEL)action {
+    UIView *container = [[UIView alloc] init];
+    container.translatesAutoresizingMaskIntoConstraints = NO;
+
+    UIVisualEffectView *glass =
+        [[UIVisualEffectView alloc] initWithEffect:
+            [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
+    glass.translatesAutoresizingMaskIntoConstraints = NO;
+    glass.layer.cornerRadius = kSideButtonDiameter / 2.0;
+    glass.layer.masksToBounds = YES;
+    glass.layer.borderWidth = 0.5;
+    glass.layer.borderColor = [UIColor separatorColor].CGColor;
+    glass.userInteractionEnabled = NO;
+    [container addSubview:glass];
+    [NSLayoutConstraint activateConstraints:@[
+        [glass.leadingAnchor constraintEqualToAnchor:container.leadingAnchor],
+        [glass.trailingAnchor constraintEqualToAnchor:container.trailingAnchor],
+        [glass.topAnchor constraintEqualToAnchor:container.topAnchor],
+        [glass.bottomAnchor constraintEqualToAnchor:container.bottomAnchor],
+    ]];
+
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    button.tag = 1001;
+    button.translatesAutoresizingMaskIntoConstraints = NO;
+    UIImage *image = [UIImage systemImageNamed:imageName];
+    if (!image && fallbackName) image = [UIImage systemImageNamed:fallbackName];
+    UIImageSymbolConfiguration *config =
+        [UIImageSymbolConfiguration configurationWithPointSize:kSideButtonIconSize
+                                                        weight:UIImageSymbolWeightSemibold];
+    [button setImage:[image imageByApplyingSymbolConfiguration:config]
+            forState:UIControlStateNormal];
+    button.tintColor = [UIColor secondaryLabelColor];
+    [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    [container addSubview:button];
+    [NSLayoutConstraint activateConstraints:@[
+        [button.leadingAnchor constraintEqualToAnchor:container.leadingAnchor],
+        [button.trailingAnchor constraintEqualToAnchor:container.trailingAnchor],
+        [button.topAnchor constraintEqualToAnchor:container.topAnchor],
+        [button.bottomAnchor constraintEqualToAnchor:container.bottomAnchor],
+    ]];
+    return container;
+}
+
+/// Middle player capsule: cover + title marquee + artist/album marquee
+/// + play/pause. Gestures: pan (swipe up / left / right / tap).
+- (UIView *)buildMiddleCapsule {
     UIVisualEffectView *capsule =
         [[UIVisualEffectView alloc] initWithEffect:
             [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
     capsule.translatesAutoresizingMaskIntoConstraints = NO;
-    capsule.layer.cornerRadius = kCapsuleHeight / 2.0;
+    capsule.layer.cornerRadius = kBarHeight / 2.0;
     capsule.layer.masksToBounds = YES;
     capsule.layer.borderWidth = 0.5;
     capsule.layer.borderColor = [UIColor separatorColor].CGColor;
+    self.middleCapsule = capsule;
 
-    UIStackView *stack = [[UIStackView alloc] init];
-    stack.axis = UILayoutConstraintAxisHorizontal;
-    stack.alignment = UIStackViewAlignmentCenter;
-    stack.spacing = 2;
-    stack.distribution = UIStackViewDistributionFill;
-    stack.translatesAutoresizingMaskIntoConstraints = NO;
-    [capsule.contentView addSubview:stack];
+    UIView *content = [[UIView alloc] init];
+    content.translatesAutoresizingMaskIntoConstraints = NO;
+    [capsule.contentView addSubview:content];
     [NSLayoutConstraint activateConstraints:@[
-        [stack.leadingAnchor constraintEqualToAnchor:capsule.contentView.leadingAnchor constant:4],
-        [stack.trailingAnchor constraintEqualToAnchor:capsule.contentView.trailingAnchor constant:-4],
-        [stack.topAnchor constraintEqualToAnchor:capsule.contentView.topAnchor constant:4],
-        [stack.bottomAnchor constraintEqualToAnchor:capsule.contentView.bottomAnchor constant:-4],
+        [content.leadingAnchor constraintEqualToAnchor:capsule.contentView.leadingAnchor constant:8],
+        [content.trailingAnchor constraintEqualToAnchor:capsule.contentView.trailingAnchor constant:-8],
+        [content.topAnchor constraintEqualToAnchor:capsule.contentView.topAnchor constant:3],
+        [content.bottomAnchor constraintEqualToAnchor:capsule.contentView.bottomAnchor constant:-3],
     ]];
-
-    // Left: 推荐
-    UIButton *home = [self tabButtonWithSystemImage:@"house" title:@"推荐"];
-    [home addTarget:self action:@selector(homeButtonTapped:) forControlEvents:UIControlEventTouchUpInside];
-    self.capsuleHomeButton = home;
-    [stack addArrangedSubview:home];
-
-    // Middle: mini player (cover + title + play/pause).
-    UIView *mini = [self buildMiniPlayer];
-    [stack addArrangedSubview:mini];
-
-    // Right: 音乐库
-    UIButton *library = [self tabButtonWithSystemImage:@"square.stack" title:@"音乐库"];
-    [library addTarget:self action:@selector(libraryButtonTapped:) forControlEvents:UIControlEventTouchUpInside];
-    self.capsuleLibraryButton = library;
-    [stack addArrangedSubview:library];
-
-    return capsule;
-}
-
-- (UIButton *)tabButtonWithSystemImage:(NSString *)imageName title:(NSString *)title {
-    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
-    UIButtonConfiguration *config = [UIButtonConfiguration plainButtonConfiguration];
-    config.image = [UIImage systemImageNamed:imageName];
-    config.attributedTitle = [[NSAttributedString alloc]
-        initWithString:title
-        attributes:@{ NSFontAttributeName: [UIFont systemFontOfSize:10 weight:UIFontWeightMedium] }];
-    // UIButtonConfiguration.imagePlacement is NSDirectionalRectEdge.
-    config.imagePlacement = NSDirectionalRectEdgeTop;
-    config.imagePadding = 2;
-    config.contentInsets = NSDirectionalEdgeInsetsMake(2, 8, 2, 8);
-    button.configuration = config;
-    button.tintColor = [UIColor secondaryLabelColor];
-    return button;
-}
-
-- (UIView *)buildMiniPlayer {
-    UIView *mini = [[UIView alloc] init];
-    mini.translatesAutoresizingMaskIntoConstraints = NO;
-
-    UIStackView *row = [[UIStackView alloc] init];
-    row.axis = UILayoutConstraintAxisHorizontal;
-    row.alignment = UIStackViewAlignmentCenter;
-    row.spacing = 6;
-    row.translatesAutoresizingMaskIntoConstraints = NO;
-    [mini addSubview:row];
-    [NSLayoutConstraint activateConstraints:@[
-        [row.leadingAnchor constraintEqualToAnchor:mini.leadingAnchor constant:4],
-        [row.trailingAnchor constraintEqualToAnchor:mini.trailingAnchor constant:-4],
-        [row.topAnchor constraintEqualToAnchor:mini.topAnchor],
-        [row.bottomAnchor constraintEqualToAnchor:mini.bottomAnchor],
-    ]];
+    self.miniContent = content;
 
     UIImageView *cover = [[UIImageView alloc] init];
     cover.translatesAutoresizingMaskIntoConstraints = NO;
@@ -490,52 +986,190 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     cover.clipsToBounds = YES;
     cover.layer.cornerRadius = 6;
     cover.backgroundColor = [UIColor tertiarySystemFillColor];
-    [NSLayoutConstraint activateConstraints:@[
-        [cover.widthAnchor constraintEqualToConstant:30],
-        [cover.heightAnchor constraintEqualToConstant:30],
-    ]];
-    self.capsuleCoverView = cover;
-    [row addArrangedSubview:cover];
+    self.coverView = cover;
+    [content addSubview:cover];
 
-    UILabel *title = [[UILabel alloc] init];
-    title.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
-    title.textColor = [UIColor labelColor];
-    title.lineBreakMode = NSLineBreakByTruncatingTail;
-    title.numberOfLines = 1;
+    CodaMarqueeLabel *title = [[CodaMarqueeLabel alloc]
+        initWithFont:[UIFont systemFontOfSize:15 weight:UIFontWeightSemibold]
+           textColor:[UIColor labelColor]];
+    title.translatesAutoresizingMaskIntoConstraints = NO;
     title.text = @"未在播放";
-    [title setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
-    [title setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
-    self.capsuleTitleLabel = title;
-    [row addArrangedSubview:title];
+    self.titleMarquee = title;
+
+    CodaMarqueeLabel *subtitle = [[CodaMarqueeLabel alloc]
+        initWithFont:[UIFont systemFontOfSize:11 weight:UIFontWeightRegular]
+           textColor:[UIColor secondaryLabelColor]];
+    subtitle.translatesAutoresizingMaskIntoConstraints = NO;
+    subtitle.text = @"Coda";
+    self.subtitleMarquee = subtitle;
+
+    UIView *texts = [[UIView alloc] init];
+    texts.translatesAutoresizingMaskIntoConstraints = NO;
+    [texts addSubview:title];
+    [texts addSubview:subtitle];
+    [NSLayoutConstraint activateConstraints:@[
+        [title.leadingAnchor constraintEqualToAnchor:texts.leadingAnchor],
+        [title.trailingAnchor constraintEqualToAnchor:texts.trailingAnchor],
+        [title.topAnchor constraintEqualToAnchor:texts.topAnchor],
+        [subtitle.leadingAnchor constraintEqualToAnchor:texts.leadingAnchor],
+        [subtitle.trailingAnchor constraintEqualToAnchor:texts.trailingAnchor],
+        [subtitle.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:1],
+        [subtitle.bottomAnchor constraintEqualToAnchor:texts.bottomAnchor],
+        [title.heightAnchor constraintEqualToConstant:19],
+        [subtitle.heightAnchor constraintEqualToConstant:14],
+    ]];
+    [content addSubview:texts];
 
     UIButton *playPause = [UIButton buttonWithType:UIButtonTypeSystem];
+    playPause.translatesAutoresizingMaskIntoConstraints = NO;
     [playPause setImage:[UIImage systemImageNamed:@"play.fill"] forState:UIControlStateNormal];
     playPause.tintColor = [UIColor labelColor];
     [playPause addTarget:self action:@selector(playPauseTapped:) forControlEvents:UIControlEventTouchUpInside];
     [playPause setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
-    self.capsulePlayPauseButton = playPause;
-    [row addArrangedSubview:playPause];
+    self.playPauseButton = playPause;
+    [content addSubview:playPause];
 
-    // Gestures on the middle mini player.
-    UISwipeGestureRecognizer *swipeUp =
-        [[UISwipeGestureRecognizer alloc] initWithTarget:self action:@selector(handleSwipeUp:)];
-    swipeUp.direction = UISwipeGestureRecognizerDirectionUp;
-    [mini addGestureRecognizer:swipeUp];
+    [NSLayoutConstraint activateConstraints:@[
+        [cover.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
+        [cover.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
+        [cover.widthAnchor constraintEqualToConstant:kCoverSize],
+        [cover.heightAnchor constraintEqualToConstant:kCoverSize],
 
-    UISwipeGestureRecognizer *swipeLeft =
-        [[UISwipeGestureRecognizer alloc] initWithTarget:self action:@selector(handleSwipeLeft:)];
-    swipeLeft.direction = UISwipeGestureRecognizerDirectionLeft;
-    [mini addGestureRecognizer:swipeLeft];
+        [texts.leadingAnchor constraintEqualToAnchor:cover.trailingAnchor constant:8],
+        [texts.trailingAnchor constraintEqualToAnchor:playPause.leadingAnchor constant:-8],
+        [texts.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
 
-    UISwipeGestureRecognizer *swipeRight =
-        [[UISwipeGestureRecognizer alloc] initWithTarget:self action:@selector(handleSwipeRight:)];
-    swipeRight.direction = UISwipeGestureRecognizerDirectionRight;
-    [mini addGestureRecognizer:swipeRight];
+        [playPause.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
+        [playPause.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
+        [playPause.widthAnchor constraintEqualToConstant:36],
+        [playPause.heightAnchor constraintEqualToConstant:36],
+    ]];
 
-    return mini;
+    // Continuous drag: swipe up (haptic at threshold, commit on release),
+    // horizontal swipe (track change), tap (open Now Playing).
+    UIPanGestureRecognizer *pan =
+        [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleCapsulePan:)];
+    pan.delegate = self;
+    [capsule addGestureRecognizer:pan];
+
+    return capsule;
 }
 
-#pragma mark - Capsule actions
+#pragma mark - Gesture delegate
+
+/// The pan must not steal touches that start on the play/pause button.
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+       shouldReceiveTouch:(UITouch *)touch {
+    if ([touch.view isDescendantOfView:self.playPauseButton]) return NO;
+    return YES;
+}
+
+#pragma mark - Capsule gestures and actions
+
+/// Continuous drag on the middle capsule, mirroring the fork's
+/// expandGesture: haptic the moment an upward drag crosses 28pt (once
+/// per drag, re-armed if the finger slides back), lift follows the
+/// finger (0.35x, max 20pt), commit on release only if still past the
+/// threshold. Horizontal flick: next/previous with a slide transition.
+/// A touch that barely moves is a tap: open Now Playing.
+- (void)handleCapsulePan:(UIPanGestureRecognizer *)pan {
+    UIView *capsule = self.middleCapsule;
+    if (!capsule) return;
+    CGPoint translation = [pan translationInView:capsule];
+    CGPoint velocity = [pan velocityInView:capsule];
+
+    switch (pan.state) {
+        case UIGestureRecognizerStateChanged: {
+            CGFloat horizontal = translation.x;
+            CGFloat vertical = translation.y;
+            BOOL isHorizontal = fabs(horizontal) > fabs(vertical);
+            if (!isHorizontal && vertical < 0) {
+                // Upward drag: haptic at the commit threshold.
+                if (vertical < -kSwipeCommitDistance && !self.swipeUpHapticFired) {
+                    UIImpactFeedbackGenerator *gen =
+                        [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+                    [gen prepare];
+                    [gen impactOccurred];
+                    self.swipeUpHapticFired = YES;
+                } else if (vertical > -kSwipeCommitDistance) {
+                    self.swipeUpHapticFired = NO;
+                }
+                // Damped lift, capped.
+                CGFloat lift = MAX(vertical * kDragLiftFactor, -kDragLiftMax);
+                self.barRow.transform = CGAffineTransformMakeTranslation(0, lift);
+            } else if (isHorizontal) {
+                // A drag that turns horizontal is not a swipe-up: drop lift.
+                self.barRow.transform = CGAffineTransformIdentity;
+            }
+            break;
+        }
+        case UIGestureRecognizerStateEnded:
+        case UIGestureRecognizerStateCancelled: {
+            CGFloat horizontal = translation.x;
+            CGFloat vertical = translation.y;
+            // Spring the row back to rest (also on commit; the tab change
+            // makes the offset invisible there).
+            [UIView animateWithDuration:0.35 delay:0
+                 usingSpringWithDamping:0.82 initialSpringVelocity:0
+                                options:0 animations:^{
+                self.barRow.transform = CGAffineTransformIdentity;
+            } completion:nil];
+            self.swipeUpHapticFired = NO;
+
+            if (pan.state == UIGestureRecognizerStateCancelled) return;
+
+            // Predicted end, like the fork's predictedEndTranslation.
+            CGFloat predictedX = horizontal + velocity.x * 0.2;
+            CGFloat predictedY = vertical + velocity.y * 0.2;
+
+            // Mostly-horizontal swipe: change track.
+            if (fabs(horizontal) > fabs(vertical)) {
+                if (horizontal < -kSwipeCommitDistance || predictedX < -kSwipePredictedDistance) {
+                    [self swipeTrackLeft:YES];
+                    return;
+                }
+                if (horizontal > kSwipeCommitDistance || predictedX > kSwipePredictedDistance) {
+                    [self swipeTrackLeft:NO];
+                    return;
+                }
+                // Small horizontal move: fall through to tap check below.
+            } else {
+                // Swipe up: commit only if still past the threshold when
+                // the finger lifts; sliding back cancels the entry.
+                if (vertical < -kSwipeCommitDistance || predictedY < -kSwipePredictedDistance) {
+                    [self swipeUpToExplore];
+                    return;
+                }
+            }
+            // Barely moved: a tap. Open Now Playing.
+            if (MAX(fabs(horizontal), fabs(vertical)) < 10.0) {
+                [self openNowPlaying];
+            }
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+- (void)swipeUpToExplore {
+    UITabBarController *tabs = self.tabBarController;
+    if (!tabs || tabs.selectedIndex == 1) return;
+    tabs.selectedIndex = 1;
+    [self refreshTabButtons];
+}
+
+/// Left swipe = next track, right swipe = previous (same as the fork).
+- (void)swipeTrackLeft:(BOOL)left {
+    UIImpactFeedbackGenerator *gen =
+        [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+    [gen prepare];
+    [gen impactOccurred];
+    // Remember the direction so the next track change slides that way.
+    self.slideNext = left;
+    self.slidePending = YES;
+    [self performPlayerAction:left ? 2 : 1];
+}
 
 - (void)homeButtonTapped:(id)sender {
     [self selectTab:0];
@@ -560,60 +1194,36 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     [self refreshTabButtons];
 }
 
-- (void)handleSwipeUp:(UISwipeGestureRecognizer *)recognizer {
-    if (recognizer.state != UIGestureRecognizerStateRecognized) return;
-    // Haptic first, then enter 探索 (tab index 1).
-    UIImpactFeedbackGenerator *gen =
-        [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
-    [gen prepare];
-    [gen impactOccurred];
-    UITabBarController *tabs = self.tabBarController;
-    if (tabs) {
-        tabs.selectedIndex = 1;
-        [self refreshTabButtons];
-    }
-}
-
-- (void)handleSwipeLeft:(UISwipeGestureRecognizer *)recognizer {
-    if (recognizer.state != UIGestureRecognizerStateRecognized) return;
-    [self impactLight];
-    [self performPlayerAction:2]; // next
-}
-
-- (void)handleSwipeRight:(UISwipeGestureRecognizer *)recognizer {
-    if (recognizer.state != UIGestureRecognizerStateRecognized) return;
-    [self impactLight];
-    [self performPlayerAction:1]; // previous
-}
-
-- (void)impactLight {
-    UIImpactFeedbackGenerator *gen =
-        [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
-    [gen prepare];
-    [gen impactOccurred];
-}
-
 - (void)playPauseTapped:(id)sender {
     [self performPlayerAction:0]; // toggle play/pause
 }
 
 /// action: 0 = toggle play/pause, 1 = previous, 2 = next.
 /// Main thread only (PlayerService is @MainActor).
+/// Direct-address calls use the runtime-resolved addresses (symbol
+/// lookup first, build-15 hard-coded fallback only on build 15);
+/// otherwise the accessibility fallback, so playback still works
+/// (best-effort) in builds where the addresses cannot be resolved.
 - (void)performPlayerAction:(NSInteger)action {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self performPlayerAction:action]; });
         return;
     }
-    id svc = CodaPlayerServiceInstance();
-    if (svc) {
-        if (action == 0) {
-            CodaPlayerCallVoid(kPlayerTogglePlayPauseVMAddr, svc);
-        } else if (action == 1) {
-            CodaPlayerCallVoid(kPlayerPreviousVMAddr, svc);
-        } else {
-            CodaPlayerCallBool(kPlayerAdvanceNextVMAddr, svc, YES);
+    BOOL done = NO;
+    if (CodaResolvePlayerAddresses()) {
+        id svc = CodaPlayerServiceInstance();
+        if (svc) {
+            if (action == 0) {
+                CodaPlayerCallVoid(gPlayerToggleAddr, svc);
+            } else if (action == 1) {
+                CodaPlayerCallVoid(gPlayerPreviousAddr, svc);
+            } else {
+                CodaPlayerCallBool(gPlayerAdvanceNextAddr, svc, YES);
+            }
+            done = YES;
         }
-    } else {
+    }
+    if (!done) {
         // Fallback: activate the matching mini-player button.
         NSInteger buttonIndex = (action == 1) ? 0 : (action == 0) ? 1 : 2;
         [self activateAccessoryButtonAtIndex:buttonIndex];
@@ -621,6 +1231,66 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     // Let Now Playing info catch up, then refresh the capsule display.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ [self refreshNowPlaying]; });
+}
+
+/// Open Now Playing (tap on the middle capsule). The fork flips
+/// PlayerService.showNowPlaying, a Swift property with no ObjC-visible
+/// setter, so the dylib cannot set it directly. Best-effort route:
+/// activate the original mini player's track element (the button that
+/// opens Now Playing), which is still in the hierarchy, moved
+/// off-screen by a transform. If it cannot be found, do nothing.
+- (void)openNowPlaying {
+    id target = [self findNowPlayingTrackElement];
+    if (target && [target respondsToSelector:@selector(accessibilityActivate)]) {
+        [target accessibilityActivate];
+    }
+}
+
+/// Find the original mini player's track-summary accessibility element:
+/// prefer an element whose hint is the fork's "打开正在播放", else a
+/// button whose label matches the current track title.
+- (id)findNowPlayingTrackElement {
+    UIView *root = self.accessoryView ?: self.tabBarController.view;
+    if (!root) return nil;
+    NSString *title = self.lastTrackTitle;
+    NSMutableArray<id> *candidates = [NSMutableArray array];
+    [self collectTrackElementsInView:root into:candidates];
+    for (id el in candidates) {
+        NSString *hint = nil;
+        if ([el respondsToSelector:@selector(accessibilityHint)]) hint = [el accessibilityHint];
+        if (hint && [hint containsString:@"打开正在播放"]) return el;
+    }
+    if (title.length > 0) {
+        for (id el in candidates) {
+            NSString *label = nil;
+            if ([el respondsToSelector:@selector(accessibilityLabel)]) label = [el accessibilityLabel];
+            if (label && [label containsString:title]) return el;
+        }
+    }
+    // Fallback: the widest button-like element in the accessory area.
+    return candidates.firstObject;
+}
+
+- (void)collectTrackElementsInView:(UIView *)view into:(NSMutableArray *)out {
+    if (!view) return;
+    if (view.isAccessibilityElement &&
+        (view.accessibilityTraits & UIAccessibilityTraitButton)) {
+        if (![out containsObject:view]) [out addObject:view];
+    }
+    NSArray *elements = view.accessibilityElements;
+    if (elements) {
+        for (id el in elements) {
+            if ([el isKindOfClass:[UIView class]]) {
+                [self collectTrackElementsInView:(UIView *)el into:out];
+            } else if ([el respondsToSelector:@selector(accessibilityTraits)] &&
+                       ([el accessibilityTraits] & UIAccessibilityTraitButton)) {
+                if (![out containsObject:el]) [out addObject:el];
+            }
+        }
+    }
+    for (UIView *sub in view.subviews) {
+        [self collectTrackElementsInView:sub into:out];
+    }
 }
 
 #pragma mark - Accessibility fallback
@@ -695,9 +1365,9 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     if (!tabs) return;
     NSInteger selected = tabs.selectedIndex;
     UIColor *accent = [self accentColor];
-    self.capsuleHomeButton.tintColor =
+    self.homeButton.tintColor =
         (selected == 0) ? accent : [UIColor secondaryLabelColor];
-    self.capsuleLibraryButton.tintColor =
+    self.libraryButton.tintColor =
         (selected == 2) ? accent : [UIColor secondaryLabelColor];
 }
 
@@ -726,35 +1396,97 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 }
 
 - (void)refreshNowPlaying {
-    if (!self.capsule) return;
+    if (!self.barHost) return;
     NSDictionary *info = [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
     NSString *title = info[MPMediaItemPropertyTitle];
-    if (title.length > 0) {
-        self.capsuleTitleLabel.text = title;
+    if (title.length == 0) title = @"未在播放";
+    NSString *artist = info[MPMediaItemPropertyArtist];
+    NSString *album = info[MPMediaItemPropertyAlbumTitle];
+    NSString *subtitle = [self subtitleForArtist:artist album:album];
+
+    BOOL trackChanged = ![title isEqualToString:self.lastTrackTitle ?: @""];
+    BOOL slide = trackChanged && self.slidePending;
+    BOOL slideLeft = self.slideNext;
+    self.slidePending = NO;
+    self.lastTrackTitle = title;
+
+    void (^applyText)(void) = ^{
+        self.titleMarquee.text = title;
+        self.subtitleMarquee.text = subtitle;
+    };
+
+    if (slide) {
+        // Apple Music-style slide: old content slides out one way, new
+        // content slides in from the other. Snapshot the old content.
+        UIView *content = self.miniContent;
+        UIView *snap = [content snapshotViewAfterScreenUpdates:NO];
+        if (snap) {
+            snap.frame = content.frame;
+            [content.superview addSubview:snap];
+            applyText();
+            CGFloat w = content.bounds.size.width;
+            CGFloat dir = slideLeft ? 1.0 : -1.0; // next: new comes from the right
+            content.transform = CGAffineTransformMakeTranslation(dir * w, 0);
+            content.alpha = 0;
+            [UIView animateWithDuration:0.3 delay:0
+                                options:UIViewAnimationOptionCurveEaseInOut
+                             animations:^{
+                snap.transform = CGAffineTransformMakeTranslation(-dir * w, 0);
+                snap.alpha = 0;
+                content.transform = CGAffineTransformIdentity;
+                content.alpha = 1;
+            } completion:^(BOOL finished) {
+                [snap removeFromSuperview];
+            }];
+        } else {
+            applyText();
+        }
+    } else if (trackChanged) {
+        // Non-swipe track change: a plain crossfade.
+        applyText();
+        self.miniContent.alpha = 0;
+        [UIView animateWithDuration:0.2 animations:^{
+            self.miniContent.alpha = 1;
+        }];
+    } else {
+        applyText();
     }
+
     MPMediaItemArtwork *artwork = info[MPMediaItemPropertyArtwork];
     if (artwork) {
         UIImage *image = [artwork imageWithSize:CGSizeMake(60, 60)];
-        if (image) self.capsuleCoverView.image = image;
+        if (image) self.coverView.image = image;
+    } else {
+        self.coverView.image = nil;
     }
     NSNumber *rate = info[MPNowPlayingInfoPropertyPlaybackRate];
     BOOL playing = rate && [rate doubleValue] > 0.0;
     NSString *symbol = playing ? @"pause.fill" : @"play.fill";
-    [self.capsulePlayPauseButton setImage:[UIImage systemImageNamed:symbol]
-                                 forState:UIControlStateNormal];
-    [self refreshCapsuleVisibility];
+    [self.playPauseButton setImage:[UIImage systemImageNamed:symbol]
+                          forState:UIControlStateNormal];
+    [self refreshTabButtons];
+    [self refreshBarVisibility];
 }
 
-/// Hide the capsule while a modal (e.g. Now Playing) is presented over
+- (NSString *)subtitleForArtist:(NSString *)artist album:(NSString *)album {
+    BOOL hasArtist = artist.length > 0;
+    BOOL hasAlbum = album.length > 0;
+    if (hasArtist && hasAlbum) return [NSString stringWithFormat:@"%@ · %@", artist, album];
+    if (hasArtist) return artist;
+    if (hasAlbum) return album;
+    return @"Coda";
+}
+
+/// Hide the bar while a modal (e.g. Now Playing) is presented over
 /// the tabs, so it does not float above the sheet.
-- (void)refreshCapsuleVisibility {
-    if (!self.capsule) return;
+- (void)refreshBarVisibility {
+    if (!self.barHost) return;
     BOOL modalUp = NO;
     UIWindow *window = [self hostWindow];
     if (window.rootViewController.presentedViewController) modalUp = YES;
     if (self.tabBarController.presentedViewController) modalUp = YES;
     if (self.tabBarController.selectedViewController.presentedViewController) modalUp = YES;
-    self.capsule.hidden = modalUp;
+    self.barHost.hidden = modalUp;
     if (self.maskView) self.maskView.hidden = modalUp;
 }
 
@@ -775,9 +1507,13 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 __attribute__((constructor)) static void CodaTweakInit(void) {
     @autoreleasepool {
         CodaTweakManager *manager = [CodaTweakManager sharedManager];
-        // Version gate first: stay completely inert in any other app/build.
+        // UI gate: bundle ID only (v1 fix — the version gate is gone).
+        // Playback addresses are resolved at runtime from the running
+        // binary's own symbol table, so the bar still appears (and
+        // playback still works) in builds other than build 15.
         if (![manager checkTargetApp]) return;
         manager.enabled = YES;
+        manager.directPlaybackAvailable = [manager checkDirectPlayback];
 
         NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
         // Install (or re-install) once the app is up and the window exists.
@@ -795,10 +1531,10 @@ __attribute__((constructor)) static void CodaTweakInit(void) {
                        name:NSUserDefaultsDidChangeNotification
                      object:nil];
 
-        // Also try shortly after load, in case the app is already active
-        // when the dylib is linked in.
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
+        // Install on the main queue, and keep retrying briefly in case
+        // the app sets up its root view controller late (v1 fix).
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [manager startInstallRetryTimer];
             [manager installIfNeeded];
         });
     }
