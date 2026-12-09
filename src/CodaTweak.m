@@ -729,73 +729,6 @@
 //  "底栏样式"); the section header above the picker stays "底栏样式".
 //  The Safari caption gained "，左右滑动切歌". The plugin version
 //  is now called v1.25.
-//
-//  v1.26 — REDO FROM v1.25 (2026-12-10, user report on v1.25):
-//  Only two fixes, nothing else changes. The first v1.26 attempt
-//  (legacy iOS 16–25 path + background-return fix) regressed
-//  scrollCollapse (the whole bar vanished); the redo on v1.25
-//  (toggle + foreground re-set) did not fix the background-return
-//  bug; the re-fix (manual polling + setTabBarHidden hide/show
-//  fallback) changed what collapse LOOKS like (whole bar hidden
-//  instead of native minimise) and was rejected. This version is
-//  reverted to v1.25 and redone with only the two fixes below.
-//   1. scrollCollapse stops working after background → foreground
-//      (needs one tab tap to recover). STYLE UNCHANGED: still only
-//      native .onScrollDown; NO manual hide/show fallback.
-//      Diagnosis: the v8 read-then-set heartbeat trusts the getter
-//      — the VALUE can read 2 while the native mechanism is no
-//      longer wired to the current scroll view. After a background
-//      return SwiftUI re-hosts the TabView; the value survives (or
-//      is re-set) but the wiring is lost until the tab bar
-//      controller re-runs its scroll-view discovery — which is
-//      exactly what a tab re-selection does (that is why one tab
-//      tap fixes it). The redo's toggle failed for the same reason:
-//      it only changed the VALUE, on a controller reference that
-//      was never verified to be the live one.
-//      Fix (foreground re-wire): (a) refresh the controller from
-//      the key window and accept it only if its view is in a window
-//      (never set behaviour on a stale/detached controller);
-//      (b) toggle Never → OnScrollDown so the system sees a real
-//      change; (c) force a layout pass on tabs.view so the
-//      controller re-evaluates its tab-bar/scroll-view relationship
-//      in the rebuilt hierarchy; (d) re-assert the current
-//      selection (same view controller — no tab switch, no button
-//      press, no visual change): the step a tab re-selection
-//      performs that re-runs the scroll-view discovery. Runs on
-//      WillEnterForeground AND DidBecomeActive, plus delayed
-//      re-runs at 0.5s and 1.5s (the window / SwiftUI re-render can
-//      still be settling when the first notification fires). The 1s
-//      heartbeat timer is moved to NSRunLoopCommonModes (a
-//      default-mode timer is paused while the user drags/scrolls)
-//      and maintainScrollCollapse now sets unconditionally (the
-//      getter lies — a correct-looking value does not mean the
-//      wiring is alive). No setTabBarHidden anywhere in this fix.
-//   2. Safari cold start: a track is waiting in the player (the
-//      capsule shows it) but tapping the capsule does not open
-//      Now Playing until play has been pressed once. The previous
-//      diagnosis (currentTrack nil, the App's guard refuses) is
-//      WRONG per the user: there IS pending content, so the fault
-//      is in the plugin's reveal path. Two findings:
-//      (a) The direct-call route is IMPOSSIBLE: the symbol tables
-//      of beta1 (290,262 symbols) and beta3 (317,019 symbols) were
-//      checked — there is NO `PlayerService.showNowPlaying()`
-//      method symbol and NO `showNowPlaying` setter symbol (only
-//      projected-value thunks and storage descriptors). The method
-//      cannot be resolved and called like togglePlayPause.
-//      (b) Route 0 (reveal) had a real gap: it restored only
-//      self.accessoryView (alpha 1) and the tab bar, but the v17
-//      bottom-region sweep hides, by frame, EVERY bottom-anchored
-//      short wide view under tabs.view — including a WRAPPER that
-//      holds the accessory — and records them in hiddenBottomViews.
-//      A swept wrapper stays alpha 0, and UIKit's hitTest never
-//      lands inside an alpha-0 ancestor, so the window hit-test
-//      found nothing even when the accessory had content. Fix:
-//      route 0 now snapshots hiddenBottomViews, unhides them for
-//      the hit-test, and re-hides them synchronously in the same
-//      run-loop turn (the tracking list is left intact — the views
-//      are still hidden, just briefly visible to the hit-test;
-//      restoreHiddenBottomViews is NOT called, it clears the list).
-//      Tapping the capsule still never starts playback.
 //  Playback addresses are resolved at runtime, in this order:
 //   1. Look up the four PlayerService symbols in the running binary's
 //      own Mach-O symbol table (LC_SYMTAB; the binary is not stripped,
@@ -1510,9 +1443,6 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 
 + (instancetype)sharedManager;
 - (void)installIfNeeded;
-- (BOOL)refreshTabBarController;
-- (void)rewireScrollCollapseAfterForeground;
-- (void)rewireScrollCollapseAfterForegroundDelayed;
 - (void)applyCurrentStyle;
 - (NSString *)readStyle;
 - (void)setStyle:(NSString *)style;
@@ -1524,8 +1454,8 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 /// The plugin's own settings page, opened from the "x插件" entry in
 /// Coda's Settings page (pushed onto the Settings navigation stack).
 /// It mirrors the fork's Settings > 杂项 > 底栏样式
-/// section exactly: title "CodaTweak v1.26" (v1.26: renamed from
-/// "CodaTweak v1.25" so the plugin version is visible), a segmented picker
+/// section exactly: title "CodaTweak v1.25" (v1.25: renamed from
+/// "底栏样式" so the plugin version is visible), a segmented picker
 /// 原始版本 / 滚动收缩 / Safari 风格, and the caption
 /// "Safari 风格：竖屏底栏收成小胶囊，左推荐、右音乐库，中间上划进探索，左右滑动切歌".
 /// The section header above the picker stays "底栏样式" — only the
@@ -1546,7 +1476,7 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v1.26";
+    self.title = @"CodaTweak v1.25";
     return self;
 }
 
@@ -1769,27 +1699,6 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     [self applyCurrentStyle];
 }
 
-/// v1.26: re-find the tab bar controller from the key window and
-/// accept it ONLY when its view is actually in a window. After a
-/// background return SwiftUI can re-host the TabView, so the cached
-/// reference may point at a detached instance — setting behaviour
-/// on it is a silent no-op (that is what the v1.26 redo's toggle ran
-/// into: its refresh never verified the window). When no live
-/// controller is found the old cache is kept; returns YES only when
-/// self.tabBarController is a live, windowed controller.
-- (BOOL)refreshTabBarController {
-    UIWindow *key = [self keyWindow];
-    UITabBarController *tabs = nil;
-    if (key.rootViewController) {
-        tabs = [[self class] tabBarControllerIn:key.rootViewController];
-    }
-    if (tabs && tabs.view.window) {
-        self.tabBarController = tabs;
-        return YES;
-    }
-    return self.tabBarController && self.tabBarController.view.window;
-}
-
 - (NSString *)readStyle {
     NSString *style = [[NSUserDefaults standardUserDefaults] stringForKey:kStyleDefaultsKey];
     if ([style isEqualToString:kStyleOriginal] ||
@@ -1870,14 +1779,10 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 /// re-render can reset the tab bar controller's minimize behaviour
 /// after the style was applied, so setting it once is not enough:
 /// the 1s heartbeat and every page appearance re-run this check.
-/// v1.26: UNCONDITIONAL set — the v8 read-then-set trusted the
-/// runtime getter, but the getter lies: the value can read 2 while
-/// the native mechanism is no longer wired to the scroll view
-/// (that is the background-return bug). The controller is refreshed
-/// first (window-verified) so the set never lands on a stale
-/// instance. Other styles are left alone here — applyCurrentStyle
-/// sets .never when switching to them, and nothing re-applies
-/// .onScrollDown behind its back.
+/// Read-then-set: the runtime getter is consulted first, so an
+/// already-correct value is never re-set. Other styles are left
+/// alone here — applyCurrentStyle sets .never when switching to
+/// them, and nothing re-applies .onScrollDown behind its back.
 - (void)maintainScrollCollapse {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self maintainScrollCollapse]; });
@@ -1887,66 +1792,10 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
     // v10: portrait only — never re-assert .onScrollDown in landscape.
     if (![self isPortraitInterface]) return;
-    if (![self refreshTabBarController]) return;
-    CodaSetTabBarMinimizeBehavior(self.tabBarController, 2); // OnScrollDown
-}
-
-/// v1.26 — foreground re-wire for scrollCollapse (the
-/// background-return bug). The style is NOT changed here: this only
-/// re-establishes the native .onScrollDown wiring that a background
-/// return loses, doing on foreground return what a tab re-selection
-/// does (that is why one tab tap used to fix it). Steps:
-///  1. refreshTabBarController — work only on a live, windowed
-///     controller (never a stale/detached one).
-///  2. Toggle Never → OnScrollDown, so the system sees a real
-///     value change (re-setting the same value is a no-op).
-///  3. Force a layout pass on tabs.view around the sets, so the
-///     controller re-evaluates its tab-bar/scroll-view relationship
-///     in the rebuilt hierarchy.
-///  4. Re-assert the current selection (same view controller — no
-///     tab switch, no button press, no visual change): the step a
-///     tab re-selection performs that re-runs the scroll-view
-///     discovery. The fork implements no re-tap-to-top behaviour,
-///     so re-asserting the same selection does not scroll the page.
-/// Runs on WillEnterForeground AND DidBecomeActive (the window can
-/// still be settling when the first notification fires), plus
-/// delayed re-runs at 0.5s and 1.5s. Idempotent and invisible, so
-/// repeating it is safe. NO manual setTabBarHidden anywhere — the
-/// collapse stays the native minimise, exactly as in v1.25.
-- (void)rewireScrollCollapseAfterForeground {
-    if (![NSThread isMainThread]) {
-        dispatch_async(dispatch_get_main_queue(), ^{ [self rewireScrollCollapseAfterForeground]; });
-        return;
+    NSInteger current = CodaGetTabBarMinimizeBehavior(self.tabBarController);
+    if (current != 2) {
+        CodaSetTabBarMinimizeBehavior(self.tabBarController, 2); // OnScrollDown
     }
-    if (!self.enabled) return;
-    if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
-    if (![self isPortraitInterface]) return;
-    if (![self refreshTabBarController]) return; // no live controller yet; a delayed re-run retries
-    UITabBarController *tabs = self.tabBarController;
-    CodaSetTabBarMinimizeBehavior(tabs, 1); // Never — force a real change
-    [tabs.view setNeedsLayout];
-    [tabs.view layoutIfNeeded];
-    CodaSetTabBarMinimizeBehavior(tabs, 2); // OnScrollDown
-    [tabs.view setNeedsLayout];
-    [tabs.view layoutIfNeeded];
-    // Same view controller — re-asserting the selection re-runs the
-    // controller's scroll-view discovery without switching tabs.
-    tabs.selectedViewController = tabs.selectedViewController;
-}
-
-/// Immediate re-wire plus delayed retries (0.5s / 1.5s) for the
-/// foreground return: the SwiftUI re-render can still be settling
-/// when the notification fires. dispatch_after (not a default-mode
-/// timer) so the retries are not paused while the user scrolls.
-- (void)rewireScrollCollapseAfterForegroundDelayed {
-    [self rewireScrollCollapseAfterForeground];
-    __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [weakSelf rewireScrollCollapseAfterForeground];
-    });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [weakSelf rewireScrollCollapseAfterForeground];
-    });
 }
 
 #pragma mark - Orientation (v10: portrait only)
@@ -3068,12 +2917,6 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         [strongSelf maintainSafariBar];
         [strongSelf removeLeakedPluginBarIfNeeded];
     }];
-    // v1.26: CommonModes — a default-mode timer is paused while the
-    // user drags/scrolls (UITrackingRunLoopMode), so the heartbeat
-    // that keeps .onScrollDown in force stopped exactly while the
-    // user was scrolling. Adding to CommonModes makes it fire in
-    // tracking mode too.
-    [[NSRunLoop mainRunLoop] addTimer:self.settingsEntryTimer forMode:NSRunLoopCommonModes];
 }
 
 /// v15 nav-bar fallback (see refreshSettingsEntryButton): the
@@ -3801,34 +3644,10 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         // content, and that is what the tap has to trigger.
         accessory = [self locateAccessoryByGeometryInView:tabs.view];
     }
-    // v1.26: snapshot of the v17-swept views (see below) — empty
-    // unless the accessory is found and the hit-test runs.
-    NSArray<UIView *> *sweptViews = @[];
-    NSArray<NSNumber *> *sweptAlphas = @[];
     if (accessory) {
         self.accessoryView = accessory;
         accessory.hidden = NO;
         accessory.alpha = 1.0;
-        // v1.26: the v17 bottom-region sweep hides, by frame, every
-        // bottom-anchored short wide view under tabs.view — including
-        // a WRAPPER that holds the accessory — and records them in
-        // hiddenBottomViews. This route used to restore only the
-        // accessory itself (alpha 1); a swept wrapper stayed alpha 0,
-        // and UIKit's hitTest never lands inside an alpha-0 ancestor,
-        // so the window hit-test found nothing even when the accessory
-        // had content (cold start with a pending track). Unhide the
-        // swept views for the hit-test below; each view's original
-        // alpha is saved and put back synchronously in the restore
-        // at the end of this method (same run-loop turn, no redraw).
-        // The tracking list is left intact — do NOT call
-        // restoreHiddenBottomViews here, it clears the list.
-        sweptViews = [self.hiddenBottomViews copy];
-        NSMutableArray<NSNumber *> *alphas = [NSMutableArray array];
-        for (UIView *v in sweptViews) {
-            [alphas addObject:@(v.alpha)];
-            v.alpha = 1.0;
-        }
-        sweptAlphas = [alphas copy];
         CGFloat w = accessory.bounds.size.width;
         CGFloat h = accessory.bounds.size.height;
         if (w > 0 && h > 0) {
@@ -3868,12 +3687,6 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     // anyway — v11: the capsule stays underneath it, never hidden,
     // and the dismissal transition shrinks it back.)
     if (tabBarWasHidden) CodaSetTabBarHidden(tabs, YES);
-    // v1.26: put every swept view back to the alpha it had when the
-    // reveal started (the sweep left them at 0; the hit-test above
-    // briefly needed them at 1).
-    for (NSUInteger i = 0; i < sweptViews.count; i++) {
-        sweptViews[i].alpha = sweptAlphas[i].floatValue;
-    }
     if (self.accessoryView) {
         self.accessoryView.hidden = accessoryWasHidden;
         if (accessoryAlpha >= 0) {
@@ -4542,18 +4355,6 @@ __attribute__((constructor)) static void CodaTweakInit(void) {
         [center addObserver:manager
                    selector:@selector(installIfNeeded)
                        name:UIWindowDidBecomeVisibleNotification
-                     object:nil];
-        // v1.26: scrollCollapse foreground re-wire (background-return
-        // bug) — on both notifications, since the window can still be
-        // settling when the first one fires. The delayed re-runs
-        // inside cover the SwiftUI re-render.
-        [center addObserver:manager
-                   selector:@selector(rewireScrollCollapseAfterForegroundDelayed)
-                       name:UIApplicationWillEnterForegroundNotification
-                     object:nil];
-        [center addObserver:manager
-                   selector:@selector(rewireScrollCollapseAfterForegroundDelayed)
-                       name:UIApplicationDidBecomeActiveNotification
                      object:nil];
         // Live style switching from Settings.bundle / the fork's settings.
         [center addObserver:manager

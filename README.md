@@ -2,7 +2,7 @@
 
 目标：官方 Coda（已在 0.1.6-beta1 和 0.1.6-beta3 上验证），最低 iOS 16.0；只认主程序可执行文件名 `CodaIOS`，不认 bundle ID 和版本号。不越狱：dylib 在打包时注入 IPA，安装时整个包重新签名（AltStore/SideStore）。
 
-## 状态（2026-12-10，v1.26，待主人真机验证）
+## 状态（2026-12-09，v1.25，已发布）
 
 - [x] 分析（`ANALYSIS.md`）——可行（带条件）。
 - [x] **地址验证（独立复核）**——所有 PlayerService 地址都用本地解析器从 Mach-O 符号表重新推导，并经反汇编确认。分析里有一处错误，已纠正（见下）。
@@ -50,7 +50,6 @@
 - [x] **v24 dylib 已编译并交付（2026-12-09）**，但真机上报：beta3 上双指长按还是没反应——根因后来确认是 bundle ID 门槛，不是手势问题（见“v25 的 bundle ID 门槛去掉”）。
 - [x] **v25 已重写并交付（2026-12-09）**：bundle ID 门槛改成认主程序可执行文件名 `CodaIOS`，改包名也能用（见下节）。
 - [x] **v1.25 已重写并交付（2026-12-09），用户确认能用**：只改两处文字——菜单页顶部标题改成“CodaTweak v1.25”，Safari 说明加了“左右滑动切歌”（见下节）。**v1.25 已在 GitHub 发布（Release v1.25，含 dylib 附件）。**
-- [x] **v1.26 已重写（2026-12-10，从 v1.25 退回重做）**：只修两处——滚动收缩切后台回来失效（样式不动）、Safari 冷启动有待播内容时点胶囊进播放页（见下节）。中间两版 v1.26（legacy 路径版、手动藏显兜底版）已废弃，不发。**v1.26 不建 GitHub Release，只发 dylib。**
 - [ ] 注入由用户自己做（不代劳）。
 
 ## v4 的 5 项修复（2026-12-09，用户试 v3 后反馈）
@@ -704,37 +703,6 @@ v24 的改动（手势挂所有窗口、允许同时识别）留着无害，不�
 v24 的全窗口双指手势、同时识别、v19 的底部区域扫法、冷启动播放状态安全守卫、几何兜底定位、滚动收缩、播放控制、横竖屏分流、退出播放页过渡、beta1 入口，一行没动。
 
 **自检**：括号平衡（`{`/`}` 417/417、`(`/`)` 1671/1671、`[`/`]` 731/731）；v24→v25 的 diff 只有文件头 v25 说明、常量 `kCodaBundleID` 改成 `kCodaExecutableName = @"CodaIOS"`、`checkTargetApp` 改读 `CFBundleExecutable`、constructor 注释改成“executable name only”这几处；源码里没有 `bundleIdentifier` 残留（只剩注释里一句说明性的 `wow.caicai.coda`）。
-
-## v1.26 从 v1.25 重做（2026-12-10，只修两处）
-
-底子：远程 main 已依次 revert 回 v1.25 原样（`ca3072f`，树和 v1.25 的 `39d3322` 逐字节一致），再在这上面改。版本号还是 v1.26，标题改成 `CodaTweak v1.26`。中间两版 v1.26 已废弃：第一版（legacy iOS 16–25 路径 + 后台回来修复）让滚动收缩整个底栏消失；重做版（toggle + 前台重设）没修好后台回来失效；再修复版（轮询 + `setTabBarHidden` 手动藏显兜底）改了收起来的样子（原生是最小化，手动是整个藏掉），被主人否了。这一版没有 legacy 代码（v1.25 本来就没有），没有手动藏显兜底。
-
-### 1. 滚动收缩切后台回来失效——样式不动，只修 bug
-
-**症状**：切后台再回来，滚动不收缩；点一次底下三个按钮任意一个才恢复。
-
-**诊断**：v8 的心跳是“读值再设”（getter 读到 2 就不设），但**值对不等于接线还在**。切后台回来 SwiftUI 会重建 TabView 层级：`tabBarMinimizeBehavior` 的值还在（或被重新设上），但原生收起机制到当前滚动视图的接线丢了，要等 tab 栏控制器重新发现滚动视图才恢复——点 tab 恰好触发了这个重新发现，所以点一次就好。上一版重做（toggle `.never` → `.onScrollDown`）没生效，因为它只改了值，而且设在了一个没验证过窗口的控制器引用上（可能是已脱离的旧实例，设了等于没设）。
-
-**修法（前台重接线，不动样式）**：切回前台时做一遍“点 tab 时让行为生效的那几步”，但不点 tab、不切 tab：
-1. `refreshTabBarController`：从 key window 重新找控制器，**只有 `view.window` 非空才认**，旧的脱离实例不再用；
-2. toggle `.never` → `.onScrollDown`，让系统看到一次真正的值变化（同值重设是空操作）；
-3. 对 `tabs.view` 强制 layout（`setNeedsLayout` + `layoutIfNeeded`），让控制器在重建后的层级里重新评估 tab 栏/滚动视图关系；
-4. 重申当前选中项（`selectedViewController = selectedViewController`，同一个控制器——不切 tab、不点按钮、无视觉变化）：这是 tab 重选时重新发现滚动视图的那一步。分叉版源码里没有任何“重选 tab 回到顶部”的处理，所以这一步不会让页面滚动。
-触发点：`WillEnterForeground` 和 `DidBecomeActive` 两个通知都挂（第一个来时窗口可能还没稳），再加 0.5 秒、1.5 秒两次延迟重跑（SwiftUI 重建可能晚于通知）。每跑一次都是幂等、无视觉变化的。另外两处配合：1 秒心跳定时器改成 `NSRunLoopCommonModes`（默认模式的定时器在用户拖动/滚动时是停的）；`maintainScrollCollapse` 改成无条件设置（getter 会撒谎，值看着对不代表接线活着）。**全程不调 `setTabBarHidden`**，收起来的样子还是原生最小化，和 v1.25 一模一样。
-
-### 2. Safari 冷启动有待播内容时，点胶囊进播放页
-
-**前提（主人纠正）**：第一次进软件虽然没播放，但播放器里有待播内容（胶囊上显示着这首歌），点胶囊就要能进这首歌的播放页，不用先点播放。
-
-**诊断**：上一版说 `currentTrack` 是 nil、App 的 guard 拒绝开页——这个前提错了，有待播内容，问题在插件点胶囊的 reveal 路径上。查了两条路：
-- **直接调 `PlayerService.showNowPlaying()` 这条路走不通**：beta1（290,262 个符号）和 beta3（317,019 个符号）的符号表都查过，**没有 `showNowPlaying()` 方法符号，也没有 `showNowPlaying` 属性的 setter 符号**（只有 projected-value thunk 和存储描述符）。像 `togglePlayPause` 那样按符号名解析地址、主线程调用是做不到的。这是硬卡点，不是没试。
-- **reveal 路径（route 0）有个真缺口**：它只恢复了 `self.accessoryView`（alpha 1）和 tab 栏，但 v17 的底部区域扫法是按 frame 藏掉 tabs.view 下所有底部短宽视图——包括**包着 accessory 的那层 wrapper**——记在 `hiddenBottomViews` 里。wrapper 还在 alpha 0，UIKit 的 hitTest 永远落不到 alpha 0 的祖先里面，所以窗口 hit-test 找不到东西，哪怕 accessory 有内容。`restoreHiddenBottomViews` 只在离开 Safari 的路径调，reveal 时从来没调过。
-
-**修法**：route 0 在 hit-test 前把 `hiddenBottomViews` 快照出来、逐个把 alpha 恢复（每个原来的 alpha 值都先存下来），hit-test 完在同一个 run-loop 回合里同步按原值藏回去；跟踪列表本身不动（不调 `restoreHiddenBottomViews`，它会清空列表）。点胶囊仍然不触发播放/暂停，只进播放页。
-
-**没动的东西**：除上面两处修复、标题和文件头/README 的 v1.26 说明，v1.25 的其他东西一行没动——bundle ID 门槛（认主程序可执行文件名 `CodaIOS`）、全窗口双指手势、同时识别、v19 的底部区域扫法、冷启动播放状态安全守卫、几何兜底定位、播放控制、横竖屏分流、退出播放页过渡、beta1 入口。
-
-**自检**：括号平衡（`{`/`}` 427/427、`(`/`)` 1754/1754、`[`/`]` 760/760）；和 v1.25 的 diff 只有上面两处修复 + 标题 + 说明这 13 处；滚动收缩的修法里没有 `setTabBarHidden`（全文件的 6 处调用都在 Safari/恢复/reveal 原有路径）；reveal 的修法不调播放接口、不改播放状态；构建出的 dylib 二进制里有 `CodaTweak v1.26`、没有 `CodaTweak v1.25`。
 
 ## v1.25 只改两处文字（2026-12-09，从 v25 出发，版本号命名为 v1.25）
 
