@@ -2,7 +2,7 @@
 
 目标：官方 Coda **0.1.6-beta1（build 15）**，bundle `wow.caicai.coda`，最低 iOS 16.0。不越狱：dylib 在打包时注入 IPA，安装时整个包重新签名（AltStore/SideStore）。
 
-## 状态（2026-12-09，v2 已重写，待 CI 编译）
+## 状态（2026-12-09，v3 已重写，待 CI 编译）
 
 - [x] 分析（`ANALYSIS.md`）——可行（带条件）。
 - [x] **地址验证（独立复核）**——所有 PlayerService 地址都用本地解析器从 Mach-O 符号表重新推导，并经反汇编确认。分析里有一处错误，已纠正（见下）。
@@ -10,8 +10,10 @@
 - [x] v1 dylib 已编译并交付（2026-12-09）。
 - [x] **v1 无效的原因已确认**（见下节）——注到了官方 0.1.5 上，版本门把它拦住了。
 - [x] **v2 已重写**：UI 改成当前分叉版 beta2（build 23）的 Safari 底栏设计（三个独立胶囊、圆形按钮、跑马灯、新手势）；**版本门已去掉**，播放地址运行时查符号表自适应；build 15 硬编码地址只作兜底。
-- [ ] CI 编译 v2 dylib（macos-15）。
-- [ ] 真机验证（清单见 ANALYSIS.md 第五节）。
+- [x] **v2 dylib 已编译并交付（2026-12-09）**，但真机上出现底部灰带（见下节）。
+- [x] **v3 已重写**：修掉灰带（毛玻璃遮罩已删除）；新增**长按中间胶囊切换底栏样式**（应用内切换）；版本门继续去掉，播放地址继续运行时自适应。
+- [ ] CI 编译 v3 dylib（macos-15）。
+- [ ] 真机验证（清单见“安装（给用户）”一节）。
 - [ ] 注入由用户自己做（不代劳）。
 
 ## 旧版 v1 为什么没效果（已确认，2026-12-09）
@@ -23,6 +25,38 @@ v1 的 dylib 本身没有问题（Mach-O 有效、LC_ID_DYLIB 正确、注入干
 - 另外 v1 的 PlayerService 直接调用地址也是从 build 15 的二进制里取的，0.1.5 的二进制布局不同，那些地址在 0.1.5 上本来就是错的，就算门没拦住，调了也会闪退。
 
 **v2 的教训**：版本门不能把整个插件拦住；地址不能只认一个构建的硬编码值。见下一节。
+
+## v2 的底部灰带问题（已确认，v3 已修掉）
+
+v2 注入官方 0.1.6-beta1 后，三个胶囊确实出来了，但底部多了一条**整宽的浅灰带**（约 120pt 高），胶囊压在它上面。分叉版 yinfu beta2 里没有这条灰带——胶囊是直接浮在内容上的。
+
+**原因**：那条灰带就是 v2 的“毛玻璃遮罩”兜底——一个 120pt 高、整宽的 `UIVisualEffectView`，钉在窗口底部，本意是在找不到 mini-player accessory 时把它盖住。它不该出现，却出现了，原因是 `hideAccessory` 会被反复调用：
+
+- `installIfNeeded` 挂在 `UIApplicationDidBecomeActive` 和 `UIWindowDidBecomeVisible` 通知上，App 每次回到前台、每个窗口出现都会重跑一次，每次都调 `hideAccessory`。
+- 第一次调用时 accessory 找到了，被 transform 移出屏幕（往下 2000pt），没问题。
+- 第二次调用时，v2 重新从头找 accessory，但它已经被移出屏幕了——`frame` 是 transform 后的包围盒，底部离容器底边约 −2000pt，通不过“底部锚定”的几何检查——所以找不到了，代码就掉进兜底，弹出了 120pt 的毛玻璃遮罩，也就是截图里那条灰带。
+
+**v3 的修法**（三处，`src/CodaTweak.m`）：
+
+1. `hideAccessory` 先复用已经找到的 `accessoryView`（还在层级里就直接重新移出屏幕），不再每次都重新找。
+2. 定位器改成**递归、坐标正确、transform 感知**：全子树递归找；用 `center + bounds` 算出不带 transform 的帧（`center` 不受 transform 影响），再换算到容器坐标系——已经被移出屏幕的 accessory 也能再找到。
+3. **毛玻璃遮罩兜底整个删除**。分叉版的做法就是藏 tab bar + 不渲染 accessory，根本不用遮罩；插件也一样（藏 tab bar + 把 accessory 移出屏幕），三个胶囊直接浮在内容上，和分叉版 beta2 完全一致，不再留下任何背景色带。
+
+## 切换底栏样式的两种方法（v3）
+
+### 1. 应用内切换：长按中间播放窗胶囊（v3 新增）
+
+**长按中间播放窗胶囊**，弹出选择框（三个选项：原始版本 / 滚动收缩 / Safari 风格，当前那项前面打勾 ✓），选了立即生效，并写进 UserDefaults（键仍是 `settings.bottomBarStyle`）。长按后松手不会误触发打开 Now Playing。
+
+### 2. 系统设置切换：系统设置 → Coda → 底栏样式（一直都有）
+
+`Settings.bundle`（`Settings.bundle/Root.plist`）在 iOS 系统设置 → Coda → 底栏样式里切换三档，改了实时生效，不用重装。
+
+**注意：注入时要把 `Settings.bundle` 一起放进 IPA**（`Payload/CodaIOS.app/Settings.bundle/`）。只注入 dylib、不放 Settings.bundle 的话，系统设置里不会出现“底栏样式”这一项。注入脚本 `inject/inject.py` 的干跑流程里已经包含这一步；自己手动注入时别漏了。
+
+### 为什么 App 自己的“设置 > 杂项”里不会出现选择器
+
+分叉版 yinfu 的设置 > 杂项里有个“底栏样式”三段选择器，那是改源码编译进 App 的。**dylib 改不了 App 自己的 SwiftUI 设置页**——SwiftUI 的设置界面是编译进主程序的，运行时注入只能叠加 UIKit 覆盖层、调公开 API，没法往它里面插一个分段选择器。所以注入版没有、也不可能有 App 内设置页里的那个选项。请用上面两种方法切换：长按中间胶囊（应用内），或系统设置 → Coda → 底栏样式。
 
 ## v2 设计（复制分叉版 beta2 build 23 的 Safari 底栏）
 
@@ -75,7 +109,7 @@ v1 的 dylib 本身没有问题（Mach-O 有效、LC_ID_DYLIB 正确、注入干
 - constructor 只做轻量注册（加载时不做 UI 操作），只认 bundle ID，不认版本号。
 - App 活跃、key window 出现后，dylib 找到 `UITabBarController`（递归遍历 `children`，和分叉版的 `NativeTabBarVisibility.tabBarController(in:)` 同一个写法）。v2 加了重试定时器（1 秒一次、最多 15 次），v1 只有通知 + 一次延迟调用，App 晚设 root view controller 时可能完全错过。
 - 样式来自 UserDefaults 的键 `settings.bottomBarStyle`（`original` / `scrollCollapse` / `safari`，默认 `safari`），通过 `NSUserDefaultsDidChangeNotification` 实时切换。
-- **safari**：隐藏原生 tab bar（`setTabBarHidden:animated:`，iOS 26 的 API，运行时通过 `objc_msgSend` 调用，这样 dylib 用旧版 SDK 也能编译），把 mini-player accessory 用 transform 移出屏幕（找不到它时用毛玻璃遮罩兜底），再叠加三个 UIKit 毛玻璃元素（左圆形推荐按钮 / 中间播放窗胶囊 / 右圆形音乐库按钮）。手势见“v2 设计”一节。播放控制优先用运行时解析的 PlayerService 地址直接调（主线程）；备选是用 `accessibilityActivate()` 点 mini-player 的按钮。曲名/封面/播放状态从 `MPNowPlayingInfoCenter` 读。
+- **safari**：隐藏原生 tab bar（`setTabBarHidden:animated:`，iOS 26 的 API，运行时通过 `objc_msgSend` 调用，这样 dylib 用旧版 SDK 也能编译），把 mini-player accessory 用 transform 移出屏幕（**v3 已删除毛玻璃遮罩兜底**——找不到 accessory 时什么都不盖，三个胶囊直接浮在内容上，和分叉版完全一致），再叠加三个 UIKit 毛玻璃元素（左圆形推荐按钮 / 中间播放窗胶囊 / 右圆形音乐库按钮）。手势见“v2 设计”一节，另加**长按中间胶囊切换底栏样式**（v3）。播放控制优先用运行时解析的 PlayerService 地址直接调（主线程）；备选是用 `accessibilityActivate()` 点 mini-player 的按钮。曲名/封面/播放状态从 `MPNowPlayingInfoCenter` 读。
 - **original**：恢复原版底栏（除此之外什么都不做）。
 - **scrollCollapse**：v2 里和 original 一样（还没实现）。
 - 点中间胶囊打开 Now Playing：尽力而为——去点原来 mini player 的曲名元素（`accessibilityActivate`），找不到就不做任何事（没有 ObjC 可见的 `showNowPlaying` 接口）。
@@ -99,13 +133,13 @@ python3 inject/inject.py <官方-ipa> <CodaTweak.dylib> <输出-ipa>
 
 ## 安装（给用户）
 
-1. 用 AltStore 或 SideStore 安装注入好的 IPA（用自己的 Apple ID）。
-2. 系统设置 → Coda → 底栏样式：原始版本 / 滚动收缩 / Safari 风格（默认 Safari 风格）。改了实时生效，不用重装。
-3. 测试：App 正常启动不闪退；Safari 三个胶囊出现；左右按钮切页；中间上划进探索带触感（松手才进、滑回去取消）；左右滑切歌带滑动过渡；播放暂停能用；三档都能切；弹出 Now Playing 时胶囊隐藏。
+1. 注入时把 `CodaTweak.dylib` 放进 `Payload/CodaIOS.app/Frameworks/`，**同时把 `Settings.bundle` 放进 `Payload/CodaIOS.app/`**，再加 `LC_LOAD_DYLIB`（可用 `inject/inject.py`）。用 AltStore 或 SideStore 安装注入好的 IPA（用自己的 Apple ID）。
+2. 切换底栏样式（二选一）：**长按中间播放窗胶囊**弹出选择框；或系统设置 → Coda → 底栏样式。默认 Safari 风格，改了实时生效，不用重装。注意：App 自己的设置 > 杂项里不会出现选择器（dylib 改不了 SwiftUI 设置页，见上节）。
+3. 测试：App 正常启动不闪退；Safari 三个胶囊出现，**底部没有任何灰带**（胶囊直接浮在内容上）；左右按钮切页；中间上划进探索带触感（松手才进、滑回去取消）；左右滑切歌带滑动过渡；播放暂停能用；长按中间胶囊能切换三档；三档都能切；弹出 Now Playing 时胶囊隐藏。
 
 ## 已知风险（需要真机验证）
 
-- mini-player accessory 视图的定位是启发式的（按位置/尺寸找）；找不到就用毛玻璃遮罩兜底——要验证原迷你播放器是不是真的被盖住了。
+- mini-player accessory 视图的定位是启发式的（按位置/尺寸找）；v3 改成递归、坐标正确、transform 感知的查找，找不到时不再用毛玻璃遮罩（遮罩已删除），而是只靠藏 tab bar——要验证原迷你播放器是不是真的不在屏幕上了，且底部没有任何灰带。
 - 运行时查符号表要求二进制没 strip（官方包目前没 strip）。如果以后官方包 strip 了符号表，直接播放会退到 build-15 兜底（仅 build 15）或无障碍兜底。
 - build 15 的硬编码地址只在 `CFBundleVersion == "15"` 时用；其他版本一律不调，避免闪退。
 - dylib 只在官方 App 用 UITabBarController 的地方激活（iOS 26 路径）。iOS 16–25 上官方 App 用的是旧版自定义底栏，dylib 在那里不生效。

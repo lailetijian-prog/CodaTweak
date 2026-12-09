@@ -1,6 +1,6 @@
 //
 //  CodaTweak.m
-//  Safari-style bottom bar dylib for official Coda — v2.
+//  Safari-style bottom bar dylib for official Coda — v3.
 //
 //  Pure Objective-C + C. No Swift. No hook of SwiftUI structs.
 //  Design copied from the fork (yinfu) 0.1.6-beta2 (build 23) Safari bar:
@@ -13,17 +13,41 @@
 //  on release, cancel if the finger slides back. Swipe left/right:
 //  next/previous track with an Apple Music-style slide transition.
 //  Tap the capsule: open Now Playing (best-effort, see below).
+//  Long-press the capsule: switch the bar style (original /
+//  scrollCollapse / Safari) in an action sheet — the in-app switcher,
+//  because a dylib cannot add a control to the app's own SwiftUI
+//  Settings page.
 //
 //  Strategy (see ../ANALYSIS.md):
 //   - Hide the native UITabBarController tab bar (iOS 26 public API).
 //   - Hide the mini-player bottom accessory by moving it off-screen
 //     (transform, not hidden=YES, so the accessibility fallback can still
-//     reach it); if it cannot be located, cover it with a frosted mask.
+//     reach it). There is NO frosted mask any more (see "GREY BAND" below).
 //   - Overlay our own UIKit glass elements on the app window.
 //   - Playback control: call PlayerService Swift methods by address,
 //     main thread only. The addresses are resolved at runtime from the
 //     main binary's own symbol table (see "RUNTIME ADAPTATION" below).
 //     Fallback: accessibilityActivate() on the mini-player buttons.
+//
+//  GREY BAND BUG (v2, fixed in v3):
+//  v2 showed a full-width light-grey strip (~120pt tall) at the bottom,
+//  with the three capsules sitting on top of it. The strip was v2's
+//  fallback "mask": a 120pt-tall UIVisualEffectView pinned to the window
+//  bottom, meant to cover the mini-player accessory when it could not
+//  be located. It appeared because hideAccessory ran MORE THAN ONCE:
+//  installIfNeeded is re-invoked on every UIApplicationDidBecomeActive /
+//  UIWindowDidBecomeVisible notification, and on the second run the
+//  already-moved accessory could no longer be found — its transform
+//  (translate 0, 2000) had pushed its frame off-screen, so the
+//  bottom-anchored geometry check failed — and the code fell through
+//  to the mask. v3 fixes this three ways: (1) hideAccessory first
+//  re-uses the already-located accessoryView instead of re-searching;
+//  (2) the locator is recursive, coordinate-correct and transform-aware,
+//  so a moved accessory is still found; (3) the mask fallback is GONE:
+//  the fork hides the tab bar and simply does not render the accessory,
+//  and the plugin mirrors that (hide tab bar + move accessory
+//  off-screen), so no cover strip is ever needed — the three capsules
+//  float directly over the content, exactly like the fork.
 //
 //  WHY v1 HAD NO EFFECT (confirmed 2026-12-09):
 //  v1 gated EVERYTHING on CFBundleVersion == "15" (official Coda
@@ -544,12 +568,12 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 @property (nonatomic, strong) CodaPassthroughView *barHost; // full-screen host
 @property (nonatomic, strong) UIView *barRow;               // the 3-element row
 @property (nonatomic, strong) NSLayoutConstraint *barRowBottomConstraint;
-@property (nonatomic, strong) UIVisualEffectView *maskView; // frosted fallback mask
 @property (nonatomic, weak) UIView *accessoryView;          // located mini-player accessory
 @property (nonatomic, copy) NSString *currentStyle;
 @property (nonatomic, strong) NSTimer *nowPlayingTimer;
 @property (nonatomic, strong) NSTimer *installRetryTimer;
 @property (nonatomic, assign) NSInteger installRetryCount;
+@property (nonatomic, assign) BOOL suppressCapsuleTap; // long-press fired: don't open Now Playing on lift
 
 @property (nonatomic, weak) UIButton *homeButton;
 @property (nonatomic, weak) UIButton *libraryButton;
@@ -716,8 +740,6 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         self.accessoryView = nil;
     }
     // Remove our overlays.
-    [self.maskView removeFromSuperview];
-    self.maskView = nil;
     [self.barHost removeFromSuperview];
     self.barHost = nil;
     self.barRow = nil;
@@ -746,13 +768,31 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 
 /// Locate the mini-player bottom accessory inside tabBarController.view
 /// and move it off-screen with a transform (never hidden=YES, so the
-/// accessibility fallback can still reach it). Falls back to a frosted
-/// mask if the view cannot be located.
+/// accessibility fallback can still reach it). There is deliberately NO
+/// frosted mask any more (v3): the fork hides the tab bar and simply
+/// does not render the accessory, and the plugin mirrors that — hide
+/// the tab bar + move the accessory off-screen. A mask would only ever
+/// show up as a grey strip under the capsules (the v2 bug), so if the
+/// accessory cannot be located we do nothing and rely on the tab-bar
+/// hiding, which also takes the accessory's chrome with it.
 - (void)hideAccessory {
     UITabBarController *tabs = self.tabBarController;
     if (!tabs) return;
     UIView *container = tabs.view;
     if (!container) return;
+
+    // v3 fix (the grey band): hideAccessory runs on every
+    // DidBecomeActive / window-visible notification, so it re-runs
+    // after the accessory was already moved. The moved accessory's
+    // frame is 2000pt off-screen, so a fresh geometry search would
+    // fail and (in v2) fall through to the mask. Re-use the already
+    // located view instead of re-searching.
+    UIView *already = self.accessoryView;
+    if (already && already.window) {
+        already.transform = CGAffineTransformMakeTranslation(0, 2000);
+        return;
+    }
+    self.accessoryView = nil;
 
     UIView *found = [self locateAccessoryInView:container];
     if (found) {
@@ -760,45 +800,50 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         // Move far below the screen; layout keeps the frame, the transform
         // only affects presentation, so it survives re-layout.
         found.transform = CGAffineTransformMakeTranslation(0, 2000);
-        // Remove any stale mask.
-        [self.maskView removeFromSuperview];
-        self.maskView = nil;
-    } else {
-        // Fallback: frosted mask over the bottom chrome area.
-        [self showMask];
     }
+    // If it cannot be located, do nothing: no mask. The tab bar is
+    // already hidden above, and the accessory's chrome goes with it.
 }
 
-/// Multi-strategy locate: prefer a SwiftUI hosting view at the bottom,
-/// else any bottom-anchored view of mini-player height that is neither
-/// the tab bar nor the full-size content view.
+/// Recursive locate: walk the whole subtree of the tab bar
+/// controller's view (the accessory may sit inside a wrapper, or
+/// inside the tab bar itself). Geometry is checked against the
+/// untransformed frame in container coordinates, so an accessory
+/// that was already moved off-screen is still recognised.
 - (UIView *)locateAccessoryInView:(UIView *)container {
-    CGFloat containerHeight = container.bounds.size.height;
-    if (containerHeight <= 0) return nil;
+    if (!container || container.bounds.size.height <= 0) return nil;
+    return [self locateAccessoryFromView:container topContainer:container];
+}
 
-    // Direct subviews first.
-    for (UIView *view in container.subviews) {
-        if (view.hidden) continue;
-        if (view == container) continue;
-        if ([view isKindOfClass:[UITabBar class]]) continue;
-        // Skip the full-size content container.
-        if (fabs(view.bounds.size.width - container.bounds.size.width) < 1.0 &&
-            fabs(view.bounds.size.height - container.bounds.size.height) < 1.0) continue;
-        if ([self viewLooksLikeAccessory:view inContainer:container]) return view;
-    }
-    // One level deeper (the accessory may sit inside a wrapper).
-    for (UIView *view in container.subviews) {
-        if ([view isKindOfClass:[UITabBar class]]) continue;
-        for (UIView *sub in view.subviews) {
-            if (sub.hidden) continue;
-            if ([self viewLooksLikeAccessory:sub inContainer:container]) return sub;
-        }
+- (UIView *)locateAccessoryFromView:(UIView *)view topContainer:(UIView *)topContainer {
+    for (UIView *sub in view.subviews) {
+        if (sub.hidden) continue;
+        if ([self viewLooksLikeAccessory:sub inContainer:topContainer]) return sub;
+        UIView *deeper = [self locateAccessoryFromView:sub topContainer:topContainer];
+        if (deeper) return deeper;
     }
     return nil;
 }
 
+/// A view's untransformed frame in container coordinates. `center`
+/// is transform-independent, so this still matches a view that was
+/// already moved off-screen by a transform (the v2 re-search bug).
+- (CGRect)untransformedFrameOfView:(UIView *)view inContainer:(UIView *)container {
+    UIView *superview = view.superview;
+    if (!superview) return view.frame;
+    CGPoint centerInContainer = [superview convertPoint:view.center toView:container];
+    return CGRectMake(centerInContainer.x - view.bounds.size.width / 2.0,
+                      centerInContainer.y - view.bounds.size.height / 2.0,
+                      view.bounds.size.width,
+                      view.bounds.size.height);
+}
+
 - (BOOL)viewLooksLikeAccessory:(UIView *)view inContainer:(UIView *)container {
-    CGRect frame = view.frame;
+    if ([view isKindOfClass:[UITabBar class]]) return NO;
+    // Skip the full-size content container.
+    if (fabs(view.bounds.size.width - container.bounds.size.width) < 1.0 &&
+        fabs(view.bounds.size.height - container.bounds.size.height) < 1.0) return NO;
+    CGRect frame = [self untransformedFrameOfView:view inContainer:container];
     CGFloat containerHeight = container.bounds.size.height;
     // Bottom-anchored: its bottom edge is near the container bottom
     // (within the tab bar + accessory zone, ~130pt).
@@ -808,35 +853,7 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     if (frame.size.height < 40.0 || frame.size.height > 70.0) return NO;
     if (frame.size.width < container.bounds.size.width * 0.5) return NO;
     // Prefer SwiftUI hosting views, but accept any view matching geometry.
-    NSString *cls = NSStringFromClass([view class]);
-    if ([cls containsString:@"Hosting"]) return YES;
     return YES;
-}
-
-- (void)showMask {
-    UIWindow *window = [self hostWindow];
-    if (!window) return;
-    if (!self.maskView) {
-        UIVisualEffectView *mask =
-            [[UIVisualEffectView alloc] initWithEffect:
-                [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
-        mask.translatesAutoresizingMaskIntoConstraints = NO;
-        // The mask is only a visual cover; it must not eat touches.
-        mask.userInteractionEnabled = NO;
-        self.maskView = mask;
-    }
-    UIVisualEffectView *mask = self.maskView;
-    if (mask.superview != window) {
-        [window addSubview:mask];
-        [NSLayoutConstraint activateConstraints:@[
-            [mask.leadingAnchor constraintEqualToAnchor:window.leadingAnchor],
-            [mask.trailingAnchor constraintEqualToAnchor:window.trailingAnchor],
-            [mask.bottomAnchor constraintEqualToAnchor:window.bottomAnchor],
-            [mask.heightAnchor constraintEqualToConstant:120.0],
-        ]];
-    }
-    // Keep the mask below the bar.
-    if (self.barHost) [window bringSubviewToFront:self.barHost];
 }
 
 #pragma mark - Bar row (three separate elements, beta2 design)
@@ -1052,7 +1069,78 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     pan.delegate = self;
     [capsule addGestureRecognizer:pan];
 
+    // Long-press the capsule: switch the bar style (v3, in-app switcher).
+    // A dylib cannot add a control to the app's own SwiftUI Settings
+    // page, so this is the in-app way to change styles. The pan's tap
+    // is suppressed after a long-press (see suppressCapsuleTap).
+    UILongPressGestureRecognizer *longPress =
+        [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(handleCapsuleLongPress:)];
+    longPress.delegate = self;
+    [capsule addGestureRecognizer:longPress];
+
     return capsule;
+}
+
+#pragma mark - Long-press style switcher (v3)
+
+/// Long-press the middle capsule: show the style picker. The flag
+/// stops the pan's tap (open Now Playing) from firing when the finger
+/// lifts after the long-press.
+- (void)handleCapsuleLongPress:(UILongPressGestureRecognizer *)press {
+    if (press.state != UIGestureRecognizerStateBegan) return;
+    self.suppressCapsuleTap = YES;
+    UIImpactFeedbackGenerator *gen =
+        [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+    [gen prepare];
+    [gen impactOccurred];
+    [self presentStylePickerFromView:self.middleCapsule];
+}
+
+/// Action sheet with the three bar styles, current one checked.
+/// Selection writes UserDefaults (settings.bottomBarStyle) and takes
+/// effect immediately. Presented from the topmost view controller.
+- (void)presentStylePickerFromView:(UIView *)sourceView {
+    NSString *current = [self readStyle];
+    UIAlertController *alert =
+        [UIAlertController alertControllerWithTitle:@"底栏样式"
+                                            message:nil
+                                     preferredStyle:UIAlertControllerStyleActionSheet];
+    NSArray<NSString *> *styles = @[kStyleOriginal, kStyleScrollCollapse, kStyleSafari];
+    NSArray<NSString *> *titles = @[@"原始版本", @"滚动收缩", @"Safari 风格"];
+    for (NSUInteger i = 0; i < styles.count; i++) {
+        NSString *style = styles[i];
+        NSString *title = titles[i];
+        if ([style isEqualToString:current]) title = [@"✓ " stringByAppendingString:title];
+        UIAlertAction *action =
+            [UIAlertAction actionWithTitle:title
+                                     style:UIAlertActionStyleDefault
+                                   handler:^(UIAlertAction *action) {
+                [[NSUserDefaults standardUserDefaults] setObject:style forKey:kStyleDefaultsKey];
+                [[NSUserDefaults standardUserDefaults] synchronize];
+                [self applyCurrentStyle];
+            }];
+        [alert addAction:action];
+    }
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+                                              style:UIAlertActionStyleCancel
+                                            handler:nil]];
+    // iPad popover anchor (no-op on iPhone, avoids a crash on iPad).
+    UIPopoverPresentationController *pop = alert.popoverPresentationController;
+    if (pop && sourceView) {
+        pop.sourceView = sourceView;
+        pop.sourceRect = sourceView.bounds;
+        pop.permittedArrowDirections = UIPopoverArrowDirectionDown;
+    }
+    UIViewController *vc = [self topViewController];
+    if (vc) [vc presentViewController:alert animated:YES completion:nil];
+}
+
+/// Topmost view controller in the key window, for presenting the picker.
+- (UIViewController *)topViewController {
+    UIWindow *window = [self keyWindow];
+    UIViewController *vc = window.rootViewController;
+    while (vc.presentedViewController) vc = vc.presentedViewController;
+    return vc;
 }
 
 #pragma mark - Gesture delegate
@@ -1115,6 +1203,14 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
                 self.barRow.transform = CGAffineTransformIdentity;
             } completion:nil];
             self.swipeUpHapticFired = NO;
+
+            // Long-press fired on this touch: the finger lifting now
+            // must not open Now Playing (the style picker is already up
+            // or was just dismissed). Clear the flag either way.
+            if (self.suppressCapsuleTap) {
+                self.suppressCapsuleTap = NO;
+                return;
+            }
 
             if (pan.state == UIGestureRecognizerStateCancelled) return;
 
@@ -1487,7 +1583,6 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     if (self.tabBarController.presentedViewController) modalUp = YES;
     if (self.tabBarController.selectedViewController.presentedViewController) modalUp = YES;
     self.barHost.hidden = modalUp;
-    if (self.maskView) self.maskView.hidden = modalUp;
 }
 
 #pragma mark - Notifications
