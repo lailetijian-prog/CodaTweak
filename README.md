@@ -2,7 +2,7 @@
 
 目标：官方 Coda **0.1.6-beta1（build 15）**，bundle `wow.caicai.coda`，最低 iOS 16.0。不越狱：dylib 在打包时注入 IPA，安装时整个包重新签名（AltStore/SideStore）。
 
-## 状态（2026-12-09，v11 已重写，待 CI 编译）
+## 状态（2026-12-09，v12 已重写，待 CI 编译）
 
 - [x] 分析（`ANALYSIS.md`）——可行（带条件）。
 - [x] **地址验证（独立复核）**——所有 PlayerService 地址都用本地解析器从 Mach-O 符号表重新推导，并经反汇编确认。分析里有一处错误，已纠正（见下）。
@@ -28,7 +28,9 @@
 - [x] **v10 已重写**：滚动收缩档拆干净 + 心跳守卫、小字叠加整个取消、只改竖屏（横屏不动、旋转先复位再应用）、关闭播放页时 Safari 底栏立即出现（见下节）。
 - [x] **v10 dylib 已编译并交付（2026-12-09）**，但真机上报 2 个问题（见“v11 的 2 项修复”；截图为证）。
 - [x] **v11 已重写**：Safari 底栏冷启动重复（accessory 重试隐藏 + 胶囊行单入口）、退出播放页不再藏底栏 + 收缩回底栏的过渡（见下节）。
-- [ ] CI 编译 v11 dylib（macos-15）。
+- [x] **v11 dylib 已编译并交付（2026-12-09）**，但真机上报 2 个问题（见“v12 的 2 项修复”）。
+- [x] **v12 已重写**：Safari 底栏和长条播放器重合（accessory 藏不住）、beta3 没有插件入口（真分析了 beta3 的包）、做成不受版本影响的通用插件（见下节）。
+- [ ] CI 编译 v12 dylib（macos-15）。
 - [ ] 真机验证（清单见“安装（给用户）”一节）。
 - [ ] 注入由用户自己做（不代劳）。
 
@@ -233,7 +235,7 @@ v3 之前是“滚动收缩按原始档处理（不实现）”，v4 实现了�
 3. **信号再放宽**：标题含“设置”；或内容含设置才有的行——词汇表扩大到“杂项 / 关于 / 账号 / 通用 / 退出登录 / 清除缓存 / 隐私 / 版本号 / 检查更新”，查 UILabel 文字、UIButton 标题**和无障碍标签**（SwiftUI 的行经常只在无障碍里暴露文字），搜索上限从 500 放到 1000 个节点；或**带返回按钮的列表页**：在导航栈里不是根页面（有返回按钮）+ 视图里有 UITableView/UICollectionView + 内容是设置项。返回按钮 + 列表这个结构要求是防误伤的：推荐/探索/音乐库是根页面、没有返回按钮，永远不会匹配；歌单/专辑页没有设置行，也不会匹配。
 4. **只加一次**：按钮按标题“x插件”去重，同一个设置页不会重复加；只加到检测命中的设置页上，不会出现在别的页面。
 
-**说明**：手里没有 beta3 的包，没法直接分析它的设置页结构，所以这些是尽量宽、尽量不依赖某一个具体结构的稳健措施，不是已验证的匹配。真机上如果 beta3 的设置页入口还是出不来，需要主人把 beta3 设置页的截图发回来，再针对性调。
+**说明**：写 v7 时手里没有 beta3 的包，没法直接分析它的设置页结构，所以这些是尽量宽、尽量不依赖某一个具体结构的稳健措施。**v12 已真分析了 beta3 的包**（见“v12 的 2 项修复”一节）：beta3 设置页是 `CodaCore.SettingsView`（NavigationStack + Form），可能没有独立的设置页控制器，v12 加了不依赖控制器的可见导航栏兜底。
 
 **换回来的路（v7，四条——常驻药丸和浮动药丸都已删除；v9 又删了长按，只剩两条，见“v9 的 2 项修复”第 2 条）**：
 1. 设置页 → 导航栏左上角“x插件”按钮 → 二级菜单。
@@ -381,6 +383,51 @@ v3 之前是“滚动收缩按原始档处理（不实现）”，v4 实现了�
 - **打开**：点 Safari 胶囊走的是 App 原生那条路（v9 修好的 `openNowPlayingViaRevealAtPoint`：先把原生界面短暂恢复出来，在窗口上 hit-test 到 accessory 自己的曲名按钮并触发它，再同步恢复插件界面）。触发的是 App 自己的曲名按钮，所以打开的动画和原生 mini player 点开时完全一致——插件没有自己的一套打开方式。
 - **回收**：关闭播放页时，播放页像原生那样收缩回到底栏播放器（mini player 胶囊）上——胶囊在关闭的瞬间就已经在那里（v11 不藏胶囊），还跟着关闭过渡一起出现（上节的 0.92 倍 + 0.55 透明度恢复到正常）。和原始版本/滚动收缩档的原生 accessory 回收看起来、感觉起来一样。
 
+## v12 的 2 项修复 + 通用插件（2026-12-09，用户试 v11 后反馈 + 发来 beta3 的包）
+
+### beta3 真分析结论（先说这个，因为它推翻了一个旧判断）
+
+主人发来了官方 Coda 0.1.6-beta3 的 IPA（11,980,651 字节，版本 0.1.6-beta3，构建号 18，Bundle ID `wow.caicai.coda`，最低 iOS 16.0）。直接解析 Mach-O 得出的结论：
+
+- **beta3 没有被 strip——之前“beta3 主程序是 stripped、没有符号表”的说法是错的。** 错的原因是分析用的 Linux 机器上根本没有 `nm` / `otool` 这两个命令，它们返回空，被误读成“0 个符号”。直接读 Mach-O 头：beta3 有完整的 `LC_SYMTAB`（317,019 个符号）和 `LC_DYSYMTAB`，符号表和字符串表一直填到文件末尾（41,473,312 字节，严丝合缝）。
+- PlayerService 四个方法在 beta3 里都能查到：单例存储 `0x1010295b0`、togglePlayPause `0x100572db4`、previous `0x100573eec`、advanceToNext `0x100588438`（file-private 哈希变了：`33_D1858B3DE0AE03E12245AFAE15042CD2LL`，但 v2 的形状匹配照样能找到，四个地址都已验证在 `__TEXT` / `__DATA` 段里）。`showNowPlaying` 的 setter 在 beta3 里同样不存在（被内联了，只有 getter），所以点胶囊进播放页还是走 accessory 曲名按钮那条路。
+- beta3 的设置页是 `CodaCore.SettingsView`（NavigationStack + Form，里面是音乐账号 / 自动混音设置 / 自定义源 / 存储空间 / 同步设置 / 关于这几个 section），主窗口还是 `IOSMiniPlayerBar` + `GlassTabBar` + `LandscapeChromeBar` + `IOSNowPlayingPresentation`。底栏结构没大变。
+- beta1（build 15）同样有完整符号表（290,262 个符号），两个版本的结构是一致的。
+
+### 1. Safari 样式底栏还是和一个长条播放器重合（v12 已修）
+
+**长条播放器是什么**：就是原生 mini player accessory（`IOSMiniPlayerBar`），iOS 26 TabView 底部的整宽长条。Safari 档下它必须完全藏起来，屏幕上只剩插件的三个胶囊。
+
+**为什么之前藏不住**：`locateAccessoryInView` 从 v9 起跳过整个 UITabBar 子树（当时是为了不把 tab 栏背景认成 accessory）。但在 beta3 里 accessory 就藏在 tab 栏的子树里，跳过等于永远找不到它，`hideAccessory` 和 `maintainSafariBar` 的重试全是空跑，长条播放器就一直以 alpha 1 贴在胶囊后面。另外 SwiftUI 会重新创建 accessory，缓存的 `accessoryView` 变成 stale（不在窗口里了）时，旧的守卫（只在 `accessoryView` 为 nil 时才重新搜索）也永远跳过。
+
+**v12 修法**：
+
+- **不再跳过 tab 栏子树**：`locateAccessoryFromView` 现在会递归进 UITabBar 里找。tab 栏本身永远不会被当成 accessory——`viewLooksLikeAccessory` 第一行就对 UITabBar 返回 NO；tab 栏的项目按钮很窄（通不过“宽度 > 容器一半”那道检查），tab 栏背景没有图片/文字内容（通不过内容检查），所以递归进去是安全的。
+- **藏起所有符合的视图，不止第一个**：新增 `collectAccessoriesInView`，把所有符合 accessory 特征的视图都收集起来（SwiftUI 可能渲染出不止一个，或者新旧两个并存），逐个藏掉。
+- **双保险**：每个 accessory 同时用 alpha 0 **和**移出屏幕（translate 2000pt）藏起来。`openNowPlayingViaRevealAtPoint` 的恢复路径和 `restoreStockBar` 都会把 alpha 和 transform 一起复位，所以移出屏幕不会漏到别的样式里。
+- **stale 缓存重新搜索**：`maintainSafariBar` 里缓存的 accessory 不在窗口里了就清掉、重新搜索（以前只在它为 nil 时才搜）。
+
+### 2. 0.1.6-beta3 还是没有插件入口（v12 已修）
+
+**原因**：beta3 的设置页是 SwiftUI NavigationStack 的一个 destination，可能**根本没有一个独立的设置页控制器**——整个 NavigationStack 都住在同一个 UIHostingController 里，插件按控制器遍历永远找不到“设置页控制器”；而且宿主控制器的 `navigationItem.title` 可能是 nil，哪怕导航栏上明明白白显示着“设置”。v6/v7 放宽的那些信号（标题、内容行、带返回按钮的列表页）都建立在“能找到那个控制器”的前提上，前提不成立就全失效。
+
+**v12 修法——加一条不依赖控制器的兜底**：
+
+- `refreshSettingsEntryButton` 里控制器路径找不到时，改去找**屏幕上标题是“设置”的导航栏**：新增 `findNavigationBarWithSettingsTitleInView`（遍历全部窗口找 `UINavigationBar`，看它的 `topItem.title` 是否含“设置”），找到就把“x插件”加到那个 `topItem` 的左上角（`addSettingsEntryToVisibleSettingsNavBar`）。导航栏是真实存在的 UIKit 视图，不管设置页是怎么托管的，这条路都通。1 秒轮询会把它补回来（SwiftUI 重建导航项时）。
+- **内容搜索预算 1000 → 5000**：SwiftUI Form 的层级非常深（每个修饰器都加一层包装视图），1000 个节点可能没搜到行标签就耗尽了，内容信号等于从来没触发过。
+
+### 3. 做成不受版本影响的通用插件（v12，用户明确要求）
+
+**播放控制只走无障碍**：`performPlayerAction` 现在只做一件事——先确保 accessory 已定位（`ensureAccessoryView`，用 v12 改进过的查找），再 `accessibilityActivate` 点 mini player 上真实存在的上一首/播放/下一首按钮（纯公开 API）。**不再调任何 PlayerService 地址。** 运行时查符号表的机器（`CodaResolvePlayerAddresses` 等）还留在代码里，但播放不再用它——就算以后某个版本的符号表真的没了，播放控制也不受影响。build 15 硬编码地址只在版本确实是 15 且符号表存在时才用，其他情况一律不用（现在播放路径里已经完全不用它了）。
+
+**v12 不依赖的东西**：不依赖符号表（播放只走无障碍）、不依赖具体类名（accessory 和设置页都是按几何/内容/可见标题认的，不是按类名）、不依赖某一个版本的视图层级（accessory 查找会进 tab 栏子树、会搜 host window、会藏所有符合的视图；设置页入口有控制器路径和可见导航栏两条路）。入口检测、底栏隐藏、播放控制全部走运行时视图层级和公开 API。
+
+**如果以后某个版本结构大变，哪部分可能失效、怎么判断**：
+
+- 播放控制最稳：只要 mini player 上还有上一首/播放/下一首这三个真实按钮，无障碍就能点到。如果以后官方把 mini player 改成没有按钮的纯手势条，左右滑和播放暂停会失效（点胶囊进播放页也一样，因为它走的是 accessory 曲名按钮）——判断办法：切歌/播放暂停没反应。
+- 底栏隐藏次之：如果以后官方把 accessory 移出 tab 栏控制器、放到别的窗口或别的容器里，`hideAccessory` 的 host window 兜底还能兜住；如果连几何特征都变了（比如 accessory 不再贴底、不再是 30–80pt 高），查找会失败，长条播放器会重新露出来——判断办法：Safari 档下底栏后面多出一条原生播放器。
+- 设置页入口相对最脆：如果以后官方把设置页改成不用导航栏的样式（比如全屏 sheet 没有标题栏），可见导航栏那条路会失效；控制器路径和内容行那两条路还在，但也要看新结构。判断办法：设置页左上角没有“x插件”按钮——这时系统设置 → Coda → 底栏样式（Settings.bundle）还能切换，不会把人锁死在一个样式里。
+
 v1 的 dylib 本身没有问题（Mach-O 有效、LC_ID_DYLIB 正确、注入干跑验证通过）。无效的根因是**注错了包**：
 
 - v1 的 constructor 要求 `CFBundleIdentifier == wow.caicai.coda` **且** `CFBundleVersion == "15"`（官方 0.1.6-beta1 build 15）才激活。
@@ -436,25 +483,26 @@ v2 注入官方 0.1.6-beta1 后，三个胶囊确实出来了，但底部多了�
 - 弹出 modal（比如 Now Playing）时胶囊会隐藏。
 - 注意：不要把这个 dylib 注入分叉版 yinfu——它自己已经有 Safari 底栏了，会出现**两套重叠的底栏**。插件只给官方 Coda 用。
 
-## 运行时自适应：版本门已去掉（v5：播放顺序反过来 + 地址验证）
+## 运行时自适应：版本门已去掉（v12：播放只走无障碍，地址机器保留但不用）
 
 **v2 没有 `CFBundleVersion` 版本门。** UI 部分只认 bundle ID（`wow.caicai.coda`），用公开 API 实现，注到任何一个 Coda 构建上都应正常工作。
 
-播放控制的地址按这个顺序解析（`CodaResolvePlayerAddresses`，只解析一次并缓存）：
+**v12 播放控制只走无障碍**：`performPlayerAction` 现在只做一件事——先确保 accessory 已定位（`ensureAccessoryView`），再 `accessibilityActivate` 点 mini player 上真实存在的上一首/播放/下一首按钮（纯公开 API）。**不再调任何 PlayerService 地址。** 下面这套地址解析机器（`CodaResolvePlayerAddresses`）还留在代码里（`checkDirectPlayback` 仍在启动时跑一次、只用来设置一个不再被读取的标志），但播放路径已经完全不依赖它——就算以后某个版本真的把符号表 strip 掉，播放控制也不受影响。
+
+播放控制的地址按这个顺序解析（`CodaResolvePlayerAddresses`，只解析一次并缓存）——**以下仅作历史记录，v12 播放已不用**：
 
 1. **首选：运行时查符号表。** 插件启动时解析主程序自身的 Mach-O 符号表（LC_SYMTAB；官方二进制没 strip，符号名都在），按符号名找到 PlayerService 的单例存储和 `togglePlayPause` / `previous` / `advanceToNext` 的真实地址（vmaddr + slide）。这样不管注到哪个版本，用的都是那个版本自己的正确地址，真正做到“直接适配”。
 2. **兜底：build 15 的硬编码地址。** 只有在查符号失败、**并且**运行的版本确实是 build 15 时（`CFBundleVersion == "15"`）才能用。这个判断只是“这组硬编码地址能不能用”的条件，**不是把整个插件拦住的版本门**——版本门本身已经去掉了，UI 在任何版本上都照常工作。
 3. **v5 新增：地址验证。** 上面两条路得到的地址，全部要过验证才算可信：三个方法地址必须落在主程序的 `__TEXT` 段（真正的机器码），单例存储地址必须落在 `__DATA` / `__DATA_CONST` 段（真正的全局变量）。任何一个不对，整组直接地址作废，直接播放功能关闭。`advanceToNext` 的形状匹配在查符号时就跳过非 `__TEXT` 的匹配、继续找下一个。
 
-播放控制的执行顺序（**v5 反过来了**）：
+播放控制的执行顺序（**v12：只剩无障碍这一条路**）：
 
-1. **先走无障碍**——去点 mini player 上真实存在的上一首/播放/下一首按钮（`accessibilityActivate`，纯公开 API，不依赖任何地址）。按钮识别优先按标签（上一首/下一首/播放/暂停），位置映射只在恰好有 3 个按钮时才用。
-2. **再走直接地址**——只在上面验证通过、且单例指针非空时才调（主线程）。
-3. **两条路都不可用就什么都不做。绝不调一个未经验证的地址。**
+1. **只走无障碍**——去点 mini player 上真实存在的上一首/播放/下一首按钮（`accessibilityActivate`，纯公开 API，不依赖任何地址）。按钮识别优先按标签（上一首/下一首/播放/暂停），位置映射只在恰好有 3 个按钮时才用。
+2. **无障碍点不到就什么都不做。绝不调地址。**
 
-v4 是“先直接调地址、失败再走无障碍”，地址一错就直接闪退，连兜底的机会都没有——这是 v4 左右滑动闪退的根因之一。
+（v5 是“先无障碍、再直接地址”；v4 是“先直接调地址、失败再走无障碍”，地址一错就直接闪退，连兜底的机会都没有——这是 v4 左右滑动闪退的根因之一。v12 把第二条路整个拿掉，播放控制和符号表彻底脱钩。）
 
-**以后 0.1.6、0.1.7 能不能直接用？** 按这个设计，只要新版没改 PlayerService 的方法名、没改底栏结构、没把符号表去掉，插件应该能直接用，不用重做。`advanceToNext` 是 file-private 方法，它的符号名里带一个随文件变化的哈希，v2 是按形状匹配的（PlayerService + 含 `advanceToNext` + 以 `userInitiated:` 签名结尾、排除闭包），哈希变了也能找到；v5 又加了 `__TEXT` 验证，形状匹配万一找错也不会调错地址。
+**以后 0.1.6、0.1.7 能不能直接用？** 按 v12 的设计，播放控制不需要符号表、不需要 PlayerService 的方法名、不需要任何地址——只要 mini player 上还有那三个真实按钮就能用。`advanceToNext` 是 file-private 方法，它的符号名里带一个随文件变化的哈希，v2 是按形状匹配的（PlayerService + 含 `advanceToNext` + 以 `userInitiated:` 签名结尾、排除闭包），哈希变了也能找到（beta3 上已验证：哈希 `33_D1858B3DE0AE03E12245AFAE15042CD2LL`，照样找到）；v5 又加了 `__TEXT` 验证，形状匹配万一找错也不会调错地址——但 v12 播放已经不用这条路了，这些只作为备用知识。入口检测、底栏隐藏、播放控制全部走运行时视图层级和公开 API，结构小变也能扛住；结构大变时哪部分可能失效、怎么判断，见“v12 的 2 项修复”一节。
 
 ## 对 ANALYSIS.md §2.3 的关键纠正（反汇编发现）
 
@@ -482,7 +530,7 @@ v4 是“先直接调地址、失败再走无障碍”，地址一错就直接�
 - constructor 只做轻量注册（加载时不做 UI 操作），只认 bundle ID，不认版本号。
 - App 活跃、key window 出现后，dylib 找到 `UITabBarController`（递归遍历 `children`，和分叉版的 `NativeTabBarVisibility.tabBarController(in:)` 同一个写法）。v2 加了重试定时器（1 秒一次、最多 15 次），v1 只有通知 + 一次延迟调用，App 晚设 root view controller 时可能完全错过。
 - 样式来自 UserDefaults 的键 `settings.bottomBarStyle`（`original` / `scrollCollapse` / `safari`，默认 `safari`），通过 `NSUserDefaultsDidChangeNotification` 实时切换。
-- **safari**：隐藏原生 tab bar（`setTabBarHidden:animated:`，iOS 26 的 API，运行时通过 `objc_msgSend` 调用，这样 dylib 用旧版 SDK 也能编译），把 mini-player accessory **留在原位、用 alpha 0 藏起来**（**v7**——以前是 translate 移出屏幕，点胶囊的 hit-test 命中不了；alpha 0 让它看不见但 frame 和子视图原封不动，曲名按钮一直可以被点到；切出 Safari 档时 alpha 还原成 1。**v3 已删除毛玻璃遮罩兜底**——找不到 accessory 时什么都不盖，三个胶囊直接浮在内容上，和分叉版完全一致），再叠加三个 UIKit 液态玻璃元素（左圆形推荐按钮 / 中间播放窗胶囊 / 右圆形音乐库按钮，**v4：`UIGlassEffect` 运行时创建**，iOS 26 以下回退到系统材质）。左右按钮的图标直接读 App 自身 tab 栏的原图（**v4**）。手势见“v2 设计”一节；**v9 删掉了长按出插件设置**（胶囊长按和原生 tab 栏长按都删了），入口只剩设置页左上角“x插件”按钮和系统设置。播放控制**先走无障碍点 mini player 的真实按钮，再走已验证的直接地址（主线程），两条路都不成就什么都不做**（v5 顺序，见“运行时自适应”）。曲名/封面/播放状态从 `MPNowPlayingInfoCenter` 读。
+- **safari**：隐藏原生 tab bar（`setTabBarHidden:animated:`，iOS 26 的 API，运行时通过 `objc_msgSend` 调用，这样 dylib 用旧版 SDK 也能编译），把 mini-player accessory **用 alpha 0 + 移出屏幕（translate 2000pt）藏起来**（**v12**——v7–v11 只用 alpha 0 藏原位，但 beta3 的 accessory 藏在 tab 栏子树里、查找器跳过它所以从来没藏住；v12 递归进 tab 栏子树找、藏起所有符合的视图、双保险；**v3 已删除毛玻璃遮罩兜底**——找不到 accessory 时什么都不盖，三个胶囊直接浮在内容上，和分叉版完全一致），再叠加三个 UIKit 液态玻璃元素（左圆形推荐按钮 / 中间播放窗胶囊 / 右圆形音乐库按钮，**v4：`UIGlassEffect` 运行时创建**，iOS 26 以下回退到系统材质）。左右按钮的图标直接读 App 自身 tab 栏的原图（**v4**）。手势见“v2 设计”一节；**v9 删掉了长按出插件设置**（胶囊长按和原生 tab 栏长按都删了），入口只剩设置页左上角“x插件”按钮和系统设置。播放控制**只走无障碍点 mini player 的真实按钮，点不到就什么都不做，不调任何地址**（v12，见“运行时自适应”）。曲名/封面/播放状态从 `MPNowPlayingInfoCenter` 读。
 - **original**：恢复原版底栏（除此之外什么都不做），`tabBarMinimizeBehavior` 设回 `.never`。
 - **scrollCollapse**：**v7 改原生机制**——恢复原版底栏（插件覆盖层全拆、accessory 的 alpha 还原成 1）后设 `tabBarMinimizeBehavior = .onScrollDown`（运行时调 `setTabBarMinimizeBehavior:`，枚举 Automatic=0、Never=1、OnScrollDown=2、OnScrollUp=3），系统自己收/显 tab 栏，和分叉版 0.1.5-beta2 同一套机制。v4–v6 的轮询定时器、pan 手势目标、主滚动视图查找、24pt/8pt 累积量已全部删除。
 - 点中间胶囊打开 Now Playing：**v9 胶囊上有专用点按手势**（`UITapGestureRecognizer`，要求 pan 先失败——之前靠 pan 的 Ended 分支推断点按，但 pan 在纯点按上根本不会开始，所以四版都没触发）。点按触发后依次尝试：**先恢复再触发（主路，v9 改成对窗口做真实 hitTest）** → 手动 frame 遍历命中曲名区的 UIControl → 点按手势（KVC，`@try/@catch`）→ 无障碍位置识别（最宽按钮）→ 无障碍提示/标签匹配。都不成就什么都不做。**v5 的随机兜底已删除，收集只走 accessory 子树、有界（2000 次）且有已访问集合。**
@@ -513,10 +561,9 @@ python3 inject/inject.py <官方-ipa> <CodaTweak.dylib> <输出-ipa>
 ## 已知风险（需要真机验证）
 
 - mini-player accessory 视图的定位是启发式的（按位置/尺寸找）；v3 改成递归、坐标正确、transform 感知的查找，找不到时不再用毛玻璃遮罩（遮罩已删除），而是只靠藏 tab bar——要验证原迷你播放器是不是真的不在屏幕上了，且底部没有任何灰带。
-- 运行时查符号表要求二进制没 strip（官方包目前没 strip）。如果以后官方包 strip 了符号表，直接播放会退到 build-15 兜底（仅 build 15）或无障碍兜底。
-- build 15 的硬编码地址只在 `CFBundleVersion == "15"` 时用；其他版本一律不调，避免闪退。
+- v12 播放控制不依赖符号表：beta3 有完整符号表（317,019 个符号，之前“beta3 被 strip”的说法是错的——`nm`/`otool` 在分析用的 Linux 机器上根本不存在，返回空被误读成 0 个符号）；就算以后某个版本真的 strip 了，播放控制也只走无障碍、不受影响。build 15 的硬编码地址只在 `CFBundleVersion == "15"` 时用；其他版本一律不调，避免闪退（v12 播放路径里已完全不用它）。
 - dylib 只在官方 App 用 UITabBarController 的地方激活（iOS 26 路径）。iOS 16–25 上官方 App 用的是旧版自定义底栏，dylib 在那里不生效。
 - 滚动收缩档在 v7 改成原生机制（`tabBarMinimizeBehavior = .onScrollDown`，和分叉版 0.1.5-beta2 同一套），插件不再轮询、不再手动藏 tab 栏。iOS 26 以下没有这个 API，调用会被跳过，滚动收缩在那里不生效（和分叉版一样，iOS 26 以下分叉版走 legacy 底栏）。
 - 点中间胶囊打开 Now Playing：胶囊上有专用 `UITapGestureRecognizer`（v9——之前靠 pan 的 Ended 分支推断点按，但 pan 在纯点按上根本不会开始，所以四版都没触发）。点按触发后依次尝试：先恢复再触发（主路，v9 改成对窗口做真实 hitTest）→ 手动 frame 遍历命中曲名区的 UIControl → 点按手势（KVC，`@try/@catch`）→ 无障碍位置识别（最宽按钮）→ 无障碍提示/标签匹配。四条都不成就什么都不做。`showNowPlaying` 的 setter 没有符号（被内联了），调不了。
 - 液态玻璃（`UIGlassEffect`）是运行时查找的；iOS 26 以下自动回退到系统材质。真机上要确认 iOS 26 的胶囊确实是液态玻璃观感。
-- 设置页导航栏按钮依赖 SwiftUI 不抹掉手动加的按钮项；1 秒轮询 + 每页出现时的检查（`viewDidAppear` 交换）会补回来。设置页检测在 v7 放宽到标题含“设置”、内容含设置行（杂项/关于/账号/通用/退出登录/清除缓存/隐私/版本号/检查更新）、带返回按钮的列表页，并搜全部窗口。beta3 的设置页结构没直接验证过（手里没有 beta3 的包），如果入口还是出不来，需要 beta3 设置页的截图再针对性调。**v7 已删掉常驻小药丸和设置页底部浮动药丸，屏幕上不再有任何飘着的入口。**
+- 设置页导航栏按钮依赖 SwiftUI 不抹掉手动加的按钮项；1 秒轮询 + 每页出现时的检查（`viewDidAppear` 交换）会补回来。设置页检测在 v7 放宽到标题含“设置”、内容含设置行（杂项/关于/账号/通用/退出登录/清除缓存/隐私/版本号/检查更新）、带返回按钮的列表页，并搜全部窗口。**v12 真分析了 beta3 的包**：beta3 设置页是 `CodaCore.SettingsView`（NavigationStack + Form），可能没有独立的设置页控制器，v12 加了不依赖控制器的兜底——找屏幕上标题是“设置”的导航栏直接加按钮；内容搜索预算也从 1000 提到 5000。**v7 已删掉常驻小药丸和设置页底部浮动药丸，屏幕上不再有任何飘着的入口。**
