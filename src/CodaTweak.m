@@ -729,67 +729,6 @@
 //  "底栏样式"); the section header above the picker stays "底栏样式".
 //  The Safari caption gained "，左右滑动切歌". The plugin version
 //  is now called v1.25.
-//
-//  v1.26 (third redo, 2026-12-10, from v1.25 — the two earlier
-//  v1.26 attempts were reverted; the user tested the second redo
-//  and both bugs were EXACTLY as in v1.25, so both of its diagnoses
-//  were wrong and are abandoned here):
-//  BUG 1 — scroll-collapse dies after background -> foreground;
-//  only tapping one of the three tab buttons restores it. The
-//  success criterion is the NATIVE minimised form: on scroll the
-//  bar must shrink into the small floating pill on the LEFT, the
-//  way it does right after switching to scroll-collapse. The
-//  second redo said "value right, wiring lost" and re-wired on
-//  foreground return (toggle + layout + same-selection re-assert)
-//  — that changed nothing on device, so either the re-wire never
-//  ran, or toggling the value does not re-run UIKit's scroll-view
-//  discovery at all (only a genuine selection change does — that
-//  is the one thing a tab tap is known to do). This version stops
-//  guessing: it (a) re-toggles on foreground return AND on a
-//  longer delay ladder (0.5/1.5/3/5s, SwiftUI can rebuild late),
-//  (b) tracks the identity of the main vertical scroll view of
-//  the selected tab and re-toggles the moment that object
-//  changes (a rebuild means the controller may still be
-//  observing the old, detached scroll view), and (c) writes a
-//  diagnostic log (see diagLog) so the next round can be decided
-//  from device data — controller pointer, getter value, scroll
-//  view pointer — instead of another guess. NO manual
-//  setTabBarHidden fallback: the collapse stays the native
-//  minimise, exactly as in v1.25.
-//  BUG 2 — Safari cold start: a pending track is shown on the
-//  capsule, but tapping it does not open Now Playing (pressing
-//  play once makes it work). The user confirmed the native mini
-//  player DOES open Now Playing on cold start in the original
-//  style, so the app's own guard (hasCurrentTrack) passes and
-//  currentTrack is restored — the failure is purely in the
-//  plugin's reveal path. The second redo said "a swept wrapper
-//  stayed alpha 0 and blocked hit-testing" and un-hid the swept
-//  views before hit-testing — that changed nothing, so the
-//  wrapper was not the blocker. The likely blocker is the
-//  locator itself: on cold start the cover has not loaded yet
-//  (no UIImageView) and the title is a SwiftUI MarqueeText, so
-//  the content check (300-node budget) can fail before ever
-//  reaching a label, and then every route dies at "no accessory".
-//  This version (a) raises the locator budgets 300 -> 3000 and
-//  logs when a budget is exhausted, and (b) adds a
-//  position-based trigger to route 0: after the reveal, it
-//  hit-tests the window at the accessory's EXPECTED position
-//  (computed live from the tab bar's frame — 25% width, a few
-//  heights above the tab bar), walks UP from the hit view, and
-//  fires the first enabled UITapGestureRecognizer (or presses
-//  the first enabled UIControl) found on an ancestor — the way
-//  the native tap reaches the track Button. The hit must not be
-//  inside a UIScrollView (page content lives there; the
-//  accessory does not), and x stays in the left 70% so a
-//  transport button can never be fired. The old locator-based
-//  routes stay as fallbacks. Tapping the capsule still never
-//  starts playback.
-//  DIAGNOSTIC LOG: diagLog records install, foreground returns,
-//  heartbeat changes, scroll-view identity, tab selection
-//  changes and every capsule-tap route outcome (ring buffer,
-//  120 lines). The plugin settings page has a "诊断日志" section
-//  showing the last lines — open it after reproducing a bug and
-//  screenshot it for the developer.
 //  Playback addresses are resolved at runtime, in this order:
 //   1. Look up the four PlayerService symbols in the running binary's
 //      own Mach-O symbol table (LC_SYMTAB; the binary is not stripped,
@@ -1456,29 +1395,6 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 // (alpha was != 0) are tracked, so restore never resurrects a
 // view that was already invisible.
 @property (nonatomic, strong) NSMutableArray<UIView *> *hiddenBottomViews;
-// v1.26: diagnostic log (ring buffer, 120 lines) + the state it
-// watches. diagStartTime is the install time; timestamps are
-// seconds since install. lastSeenMainScrollView tracks the main
-// vertical scroll view of the selected tab (weak — a rebuilt
-// SwiftUI ScrollView is a new object, and the old one must not
-// be retained); lastDiag* remember the last logged values so the
-// heartbeat only logs on CHANGE.
-@property (nonatomic, strong) NSMutableArray<NSString *> *diagLogLines;
-@property (nonatomic, assign) CFAbsoluteTime diagStartTime;
-@property (nonatomic, weak) UIView *lastSeenMainScrollView;
-@property (nonatomic, assign) NSInteger lastDiagSelectedIndex;
-@property (nonatomic, assign) NSInteger lastDiagGetter;
-@property (nonatomic, assign) NSUInteger lastDiagTabsAddress;
-@property (nonatomic, assign) NSUInteger lastDiagScrollAddress;
-- (void)diagLog:(NSString *)format, ...;
-- (NSString *)diagLogText;
-- (UIScrollView *)mainScrollViewForSelectedTab;
-- (UIScrollView *)mainScrollViewInView:(UIView *)view remaining:(NSInteger *)remaining;
-- (BOOL)refreshTabBarController;
-- (void)rewireScrollCollapseAfterForeground;
-- (void)rewireScrollCollapseAfterForegroundDelayed;
-- (BOOL)fireTapAtWindowPoint:(CGPoint)point window:(UIWindow *)window;
-- (BOOL)openNowPlayingViaPositionAtPoint:(CGPoint)pointInWindow tabs:(UITabBarController *)tabs window:(UIWindow *)window;
 @property (nonatomic, copy) NSString *currentStyle;
 @property (nonatomic, strong) NSTimer *nowPlayingTimer;
 @property (nonatomic, strong) NSTimer *installRetryTimer;
@@ -1538,7 +1454,7 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 /// The plugin's own settings page, opened from the "x插件" entry in
 /// Coda's Settings page (pushed onto the Settings navigation stack).
 /// It mirrors the fork's Settings > 杂项 > 底栏样式
-/// section exactly: title "CodaTweak v1.26" (v1.25: renamed from
+/// section exactly: title "CodaTweak v1.25" (v1.25: renamed from
 /// "底栏样式" so the plugin version is visible), a segmented picker
 /// 原始版本 / 滚动收缩 / Safari 风格, and the caption
 /// "Safari 风格：竖屏底栏收成小胶囊，左推荐、右音乐库，中间上划进探索，左右滑动切歌".
@@ -1560,22 +1476,18 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v1.26";
+    self.title = @"CodaTweak v1.25";
     return self;
 }
 
 - (void)viewDidLoad {
     [super viewDidLoad];
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaStyleCell"];
-    [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaDiagCell"];
-    [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaDiagClearCell"];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     [self refreshSegmentedControl];
-    // v1.26: the diagnostic log is fresh every time the page opens.
-    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:1] withRowAnimation:UITableViewRowAnimationNone];
 }
 
 - (void)refreshSegmentedControl {
@@ -1597,54 +1509,19 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 
 #pragma mark - Table
 
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 2; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 1; }
 
-- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return section == 0 ? 1 : 2;
-}
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return 1; }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    return section == 0 ? @"底栏样式" : @"诊断日志";
+    return @"底栏样式";
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    if (section == 0) {
-        return @"Safari 风格：竖屏底栏收成小胶囊，左推荐、右音乐库，中间上划进探索，左右滑动切歌";
-    }
-    return @"切后台回来、点胶囊后，打开这里截图发给开发者。点下面一行清空日志。";
+    return @"Safari 风格：竖屏底栏收成小胶囊，左推荐、右音乐库，中间上划进探索，左右滑动切歌";
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (indexPath.section == 1) {
-        if (indexPath.row == 0) {
-            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaDiagCell" forIndexPath:indexPath];
-            cell.selectionStyle = UITableViewCellSelectionStyleNone;
-            UILabel *label = (UILabel *)[cell.contentView viewWithTag:9001];
-            if (!label) {
-                label = [[UILabel alloc] init];
-                label.tag = 9001;
-                label.numberOfLines = 0;
-                label.font = [UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightRegular];
-                label.textColor = [UIColor secondaryLabelColor];
-                label.translatesAutoresizingMaskIntoConstraints = NO;
-                [cell.contentView addSubview:label];
-                [NSLayoutConstraint activateConstraints:@[
-                    [label.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16],
-                    [label.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16],
-                    [label.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:8],
-                    [label.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-8],
-                ]];
-            }
-            label.text = [[CodaTweakManager sharedManager] diagLogText];
-            return cell;
-        }
-        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaDiagClearCell" forIndexPath:indexPath];
-        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-        cell.textLabel.text = @"清空诊断日志";
-        cell.textLabel.textAlignment = NSTextAlignmentCenter;
-        cell.textLabel.textColor = [UIColor systemRedColor];
-        return cell;
-    }
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaStyleCell" forIndexPath:indexPath];
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
     if (!self.styleSegmentedControl) {
@@ -1669,24 +1546,7 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 }
 
 - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (indexPath.section == 0) return 56;
-    if (indexPath.row == 0) return UITableViewAutomaticDimension;
-    return 44;
-}
-
-- (CGFloat)tableView:(UITableView *)tableView estimatedHeightForRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (indexPath.section == 1 && indexPath.row == 0) return 300;
     return 56;
-}
-
-- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
-    [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (indexPath.section == 1 && indexPath.row == 1) {
-        CodaTweakManager *manager = [CodaTweakManager sharedManager];
-        [manager.diagLogLines removeAllObjects];
-        [manager diagLog:@"LOG cleared by user"];
-        [tableView reloadSections:[NSIndexSet indexSetWithIndex:1] withRowAnimation:UITableViewRowAnimationNone];
-    }
 }
 
 #pragma mark - Style change
@@ -1734,77 +1594,8 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     dispatch_once(&onceToken, ^{
         manager = [[CodaTweakManager alloc] init];
         manager.currentStyle = kStyleSafari;
-        manager.diagLogLines = [NSMutableArray array];
-        manager.diagStartTime = CFAbsoluteTimeGetCurrent();
-        manager.lastDiagSelectedIndex = -1;
-        manager.lastDiagGetter = -99;
     });
     return manager;
-}
-
-/// v1.26 diagnostic log: timestamped ring buffer (120 lines).
-/// Main thread only (every call site is main). Cheap: one string
-/// format + array append per event; the heartbeat only logs on
-/// change, so a healthy run stays quiet.
-- (void)diagLog:(NSString *)format, ... {
-    if (![NSThread isMainThread]) return;
-    va_list args;
-    va_start(args, format);
-    NSString *msg = [[NSString alloc] initWithFormat:format arguments:args];
-    va_end(args);
-    if (!self.diagLogLines) self.diagLogLines = [NSMutableArray array];
-    if (self.diagStartTime == 0) self.diagStartTime = CFAbsoluteTimeGetCurrent();
-    NSTimeInterval t = CFAbsoluteTimeGetCurrent() - self.diagStartTime;
-    [self.diagLogLines addObject:[NSString stringWithFormat:@"[+%05.1fs] %@", t, msg]];
-    while (self.diagLogLines.count > 120) [self.diagLogLines removeObjectAtIndex:0];
-}
-
-/// Last 40 log lines for the settings-page viewer.
-- (NSString *)diagLogText {
-    NSArray<NSString *> *lines = self.diagLogLines ?: @[];
-    if (lines.count == 0) return @"（暂无日志）";
-    NSUInteger from = lines.count > 40 ? lines.count - 40 : 0;
-    return [[lines subarrayWithRange:NSMakeRange(from, lines.count - from)] componentsJoinedByString:@"\n"];
-}
-
-/// v1.26: the main VERTICAL scroll view of the currently selected
-/// tab — the one UIKit's tabBarMinimizeBehavior tracks. Walks the
-/// selected view controller's view subtree (bounded, 2000 nodes)
-/// and returns the first UIScrollView that is actually scrollable
-/// vertically (content taller than bounds by > 20pt), in a window,
-/// with non-zero bounds. Horizontal shelves (content taller by
-/// ~0) are excluded by the same test. Returns nil when the tab
-/// has no vertical scroller (or the hierarchy is not ready).
-/// Used ONLY to track identity (did SwiftUI rebuild the content?)
-/// and for the diagnostic log — never to hide anything.
-- (UIScrollView *)mainScrollViewForSelectedTab {
-    UITabBarController *tabs = self.tabBarController;
-    UIViewController *selected = tabs.selectedViewController;
-    if (!selected || !selected.view) return nil;
-    NSInteger remaining = 2000;
-    return [self mainScrollViewInView:selected.view remaining:&remaining];
-}
-
-- (UIScrollView *)mainScrollViewInView:(UIView *)view remaining:(NSInteger *)remaining {
-    if (!view || *remaining <= 0) return nil;
-    for (UIView *sub in view.subviews) {
-        if (*remaining <= 0) return nil;
-        (*remaining)--;
-        if ([sub isKindOfClass:[UIScrollView class]]) {
-            UIScrollView *sv = (UIScrollView *)sub;
-            if (sv.window && sv.bounds.size.width > 0 && sv.bounds.size.height > 0 &&
-                sv.contentSize.height > sv.bounds.size.height + 20.0) {
-                return sv;
-            }
-            // A horizontal shelf is still a scroll view, but it is
-            // not the tracked one — do not descend into it either
-            // (its cells are not the page's main scroller).
-            continue;
-        }
-        UIScrollView *found = [self mainScrollViewInView:sub remaining:remaining];
-        if (found) return found;
-    }
-    return nil;
 }
 
 #pragma mark - Gates
@@ -1900,34 +1691,12 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     }
     if (!tabs) return; // not ready yet; the retry timer / next activation retries
     self.tabBarController = tabs;
-    [self diagLog:@"INSTALL tabs=%p window=%@ style=%@ portrait=%d",
-        tabs, tabs.view.window ? @"Y" : @"N", [self readStyle], [self isPortraitInterface]];
 
     // v23/v24: attach the two-finger long-press entry (one
     // recogniser per window, re-attached by the 1s timer too, so a
     // window change is recovered).
     [self ensureTwoFingerLongPress];
     [self applyCurrentStyle];
-}
-
-/// v1.26: re-find the tab bar controller from the key window and
-/// accept it ONLY when its view is actually in a window. After a
-/// background return SwiftUI can re-host the TabView, so the cached
-/// reference may point at a detached instance — setting behaviour
-/// on it is a silent no-op. When no live controller is found the
-/// old cache is kept; returns YES only when self.tabBarController
-/// is a live, windowed controller.
-- (BOOL)refreshTabBarController {
-    UIWindow *key = [self keyWindow];
-    UITabBarController *tabs = nil;
-    if (key.rootViewController) {
-        tabs = [[self class] tabBarControllerIn:key.rootViewController];
-    }
-    if (tabs && tabs.view.window) {
-        self.tabBarController = tabs;
-        return YES;
-    }
-    return self.tabBarController && self.tabBarController.view.window;
 }
 
 - (NSString *)readStyle {
@@ -2003,29 +1772,17 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     }
 }
 
-#pragma mark - scrollCollapse maintenance (v8, v1.26 reworked)
+#pragma mark - scrollCollapse maintenance (v8)
 
 /// Keep .onScrollDown in force while the style is scrollCollapse
 /// (v8 — the "works only once" fix). The app's own SwiftUI
 /// re-render can reset the tab bar controller's minimize behaviour
 /// after the style was applied, so setting it once is not enough:
 /// the 1s heartbeat and every page appearance re-run this check.
-/// v1.26: UNCONDITIONAL set — the v8 read-then-set trusted the
-/// runtime getter, but the getter can lie: the value can read 2
-/// while the native mechanism is no longer wired to the scroll
-/// view (that is the background-return bug). The controller is
-/// refreshed first (window-verified) so the set never lands on a
-/// stale instance. Other styles are left alone here —
-/// applyCurrentStyle sets .never when switching to them, and
-/// nothing re-applies .onScrollDown behind its back.
-/// v1.26 also tracks the main scroll view's identity: if the
-/// object changed since the last check (SwiftUI rebuilt the tab
-/// content — a new UIScrollView), the rewire runs again, because
-/// the controller may still be observing the old, detached
-/// scroll view. The heartbeat only logs on change, so a healthy
-/// run stays quiet. NO setTabBarHidden anywhere here — the
-/// collapse stays the native minimise (small pill on the left),
-/// exactly as in v1.25.
+/// Read-then-set: the runtime getter is consulted first, so an
+/// already-correct value is never re-set. Other styles are left
+/// alone here — applyCurrentStyle sets .never when switching to
+/// them, and nothing re-applies .onScrollDown behind its back.
 - (void)maintainScrollCollapse {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self maintainScrollCollapse]; });
@@ -2035,113 +1792,9 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
     // v10: portrait only — never re-assert .onScrollDown in landscape.
     if (![self isPortraitInterface]) return;
-    if (![self refreshTabBarController]) return;
-    CodaSetTabBarMinimizeBehavior(self.tabBarController, 2); // OnScrollDown
-    // v1.26: log only on change (controller pointer, getter,
-    // selected tab, main scroll view pointer).
-    NSInteger getter = CodaGetTabBarMinimizeBehavior(self.tabBarController);
-    NSInteger selected = self.tabBarController.selectedIndex;
-    UIScrollView *scroll = [self mainScrollViewForSelectedTab];
-    NSUInteger scrollAddr = (NSUInteger)scroll;
-    NSUInteger tabsAddr = (NSUInteger)self.tabBarController;
-    if (tabsAddr != self.lastDiagTabsAddress || getter != self.lastDiagGetter ||
-        selected != self.lastDiagSelectedIndex || scrollAddr != self.lastDiagScrollAddress) {
-        [self diagLog:@"HB tabs=%p getter=%ld sel=%ld scroll=%p offY=%.0f",
-            self.tabBarController, (long)getter, (long)selected, scroll, scroll.contentOffset.y];
-        self.lastDiagTabsAddress = tabsAddr;
-        self.lastDiagGetter = getter;
-        self.lastDiagSelectedIndex = selected;
-        self.lastDiagScrollAddress = scrollAddr;
-    }
-    // v1.26: the main scroll view changed identity — SwiftUI
-    // rebuilt the tab content. Re-run the foreground rewire so
-    // the native mechanism can re-attach to the NEW scroll view
-    // (a plain value set does not re-run discovery).
-    if (scroll && scroll != self.lastSeenMainScrollView) {
-        BOOL firstSight = (self.lastSeenMainScrollView == nil);
-        self.lastSeenMainScrollView = scroll;
-        if (!firstSight) {
-            [self diagLog:@"SCROLLVIEW CHANGED -> rewire"];
-            [self rewireScrollCollapseAfterForeground];
-        }
-    }
-}
-
-/// v1.26 — foreground re-wire for scrollCollapse (the
-/// background-return bug). The style is NOT changed here: this only
-/// re-establishes the native .onScrollDown wiring that a background
-/// return loses, doing on foreground return what a tab re-selection
-/// does (that is why one tab tap used to fix it). Steps:
-///  1. refreshTabBarController — work only on a live, windowed
-///     controller (never a stale/detached one).
-///  2. Toggle Never → OnScrollDown, so the system sees a real
-///     value change (re-setting the same value is a no-op).
-///  3. Force a layout pass on tabs.view around the sets, so the
-///     controller re-evaluates its tab-bar/scroll-view relationship
-///     in the rebuilt hierarchy.
-///  4. Re-assert the current selection (same view controller — no
-///     tab switch, no button press, no visual change): the step a
-///     tab re-selection performs that re-runs the scroll-view
-///     discovery. The fork implements no re-tap-to-top behaviour,
-///     so re-asserting the same selection does not scroll the page.
-/// Runs on WillEnterForeground AND DidBecomeActive (the window can
-/// still be settling when the first notification fires), plus
-/// delayed re-runs at 0.5s / 1.5s / 3s / 5s (SwiftUI can rebuild
-/// the tab content late — the second redo's 0.5/1.5s ladder may
-/// have run before the new scroll view existed). Idempotent and
-/// invisible, so repeating it is safe. NO manual setTabBarHidden
-/// anywhere — the collapse stays the native minimise, exactly as
-/// in v1.25. NOTE (honest): the second redo proved this rewire
-/// changes nothing on device, so it may be that toggling the
-/// value does NOT re-run UIKit's scroll-view discovery at all
-/// and only a genuine selection change does. The diag log is
-/// there to settle that on the next round from device data.
-- (void)rewireScrollCollapseAfterForeground {
-    if (![NSThread isMainThread]) {
-        dispatch_async(dispatch_get_main_queue(), ^{ [self rewireScrollCollapseAfterForeground]; });
-        return;
-    }
-    if (!self.enabled) return;
-    if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
-    if (![self isPortraitInterface]) return;
-    UITabBarController *before = self.tabBarController;
-    if (![self refreshTabBarController]) {
-        [self diagLog:@"FG rewire: NO live controller"];
-        return; // no live controller yet; a delayed re-run retries
-    }
-    UITabBarController *tabs = self.tabBarController;
-    NSInteger getterBefore = CodaGetTabBarMinimizeBehavior(tabs);
-    CodaSetTabBarMinimizeBehavior(tabs, 1); // Never — force a real change
-    [tabs.view setNeedsLayout];
-    [tabs.view layoutIfNeeded];
-    CodaSetTabBarMinimizeBehavior(tabs, 2); // OnScrollDown
-    [tabs.view setNeedsLayout];
-    [tabs.view layoutIfNeeded];
-    // Same view controller — re-asserting the selection re-runs the
-    // controller's scroll-view discovery without switching tabs.
-    tabs.selectedViewController = tabs.selectedViewController;
-    NSInteger getterAfter = CodaGetTabBarMinimizeBehavior(tabs);
-    UIScrollView *scroll = [self mainScrollViewForSelectedTab];
-    if (scroll) self.lastSeenMainScrollView = scroll;
-    [self diagLog:@"FG rewire tabs %p->%p getter %ld->%ld sel=%ld scroll=%p",
-        before, tabs, (long)getterBefore, (long)getterAfter,
-        (long)tabs.selectedIndex, scroll];
-}
-
-/// Immediate re-wire plus delayed retries (0.5s / 1.5s / 3s / 5s)
-/// for the foreground return: the SwiftUI re-render can still be
-/// settling when the notification fires. dispatch_after (not a
-/// default-mode timer) so the retries are not paused while the
-/// user scrolls.
-- (void)rewireScrollCollapseAfterForegroundDelayed {
-    [self diagLog:@"FG notification received"];
-    [self rewireScrollCollapseAfterForeground];
-    __weak typeof(self) weakSelf = self;
-    for (NSNumber *delayNum in @[@0.5, @1.5, @3.0, @5.0]) {
-        NSTimeInterval delay = delayNum.doubleValue;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [weakSelf rewireScrollCollapseAfterForeground];
-        });
+    NSInteger current = CodaGetTabBarMinimizeBehavior(self.tabBarController);
+    if (current != 2) {
+        CodaSetTabBarMinimizeBehavior(self.tabBarController, 2); // OnScrollDown
     }
 }
 
@@ -2452,14 +2105,7 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     // mini player always has both; a tab-bar background view,
     // a toolbar or a banner has neither. This is what keeps the
     // finder from returning a bare chrome view.
-    // v1.26: budget 300 -> 3000. A SwiftUI hierarchy is deep: the
-    // title lives inside GeometryReader > VStack > MarqueeText,
-    // and on cold start the cover has not loaded yet, so the
-    // search must reach the label. A 300-node budget can run out
-    // before the label is visited, and then the locator fails and
-    // every tap route dies at "no accessory". 3000 nodes is still
-    // a bounded, fast walk on the main thread.
-    NSInteger budget = 3000;
+    NSInteger budget = 300;
     if (![self subtreeContainsImageOrLabel:view remaining:&budget]) return NO;
     // Prefer SwiftUI hosting views, but accept any view matching geometry.
     return YES;
@@ -2495,7 +2141,6 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 - (BOOL)subtreeContainsImageOrLabel:(UIView *)view remaining:(NSInteger *)remaining {
     if (!view || *remaining <= 0) return NO;
     (*remaining)--;
-    if (*remaining == 0) [self diagLog:@"LOCATE budget exhausted (image/label search)"];
     if ([view isKindOfClass:[UIImageView class]] && view.bounds.size.width >= 20.0) return YES;
     if ([view isKindOfClass:[UILabel class]] && ((UILabel *)view).text.length > 1) return YES;
     for (UIView *sub in view.subviews) {
@@ -2552,16 +2197,13 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 /// still tappable.
 - (BOOL)subtreeContainsControlOrTapGesture:(UIView *)view {
     if (!view) return NO;
-    // v1.26: budget 300 -> 3000 (same SwiftUI-depth reason as the
-    // content check above).
-    NSInteger budget = 3000;
+    NSInteger budget = 300;
     return [self subtreeContainsControlOrTapGesture:view remaining:&budget];
 }
 
 - (BOOL)subtreeContainsControlOrTapGesture:(UIView *)view remaining:(NSInteger *)remaining {
     if (!view || *remaining <= 0) return NO;
     (*remaining)--;
-    if (*remaining == 0) [self diagLog:@"LOCATE budget exhausted (control/tap search)"];
     if ([view isKindOfClass:[UIControl class]]) return YES;
     for (UIGestureRecognizer *gr in view.gestureRecognizers) {
         if ([gr isKindOfClass:[UITapGestureRecognizer class]] && gr.enabled) return YES;
@@ -3029,8 +2671,6 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     UIView *capsule = self.middleCapsule;
     if (!capsule || !capsule.window) return;
     CGPoint pointInWindow = [tap locationInView:capsule.window];
-    [self diagLog:@"TAP capsule fired at (%.0f,%.0f) style=%@ acc=%p",
-        pointInWindow.x, pointInWindow.y, [self readStyle], self.accessoryView];
     [self openNowPlayingAtPoint:pointInWindow];
 }
 
@@ -3902,15 +3542,12 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 ///  remain as fallbacks.
 - (void)openNowPlayingAtPoint:(CGPoint)pointInWindow {
     if ([self openNowPlayingViaRevealAtPoint:pointInWindow]) return;
-    if ([self openNowPlayingViaHitTest]) { [self diagLog:@"TAP route1 hitTest OK"]; return; }
-    if ([self openNowPlayingViaTapGesture]) { [self diagLog:@"TAP route2 tapGesture OK"]; return; }
-    if ([self openNowPlayingViaWidestAccessoryButton]) { [self diagLog:@"TAP route3 widestButton OK"]; return; }
+    if ([self openNowPlayingViaHitTest]) return;
+    if ([self openNowPlayingViaTapGesture]) return;
+    if ([self openNowPlayingViaWidestAccessoryButton]) return;
     id target = [self findNowPlayingTrackElement];
     if (target && [target respondsToSelector:@selector(accessibilityActivate)]) {
         [target accessibilityActivate];
-        [self diagLog:@"TAP route4 accessibility OK"];
-    } else {
-        [self diagLog:@"TAP all routes FAILED"];
     }
 }
 
@@ -3949,94 +3586,6 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         }
     }
     return nil;
-}
-
-/// v1.26: fire the tap handling for ONE window point by walking
-/// UP from the hit view. UIKit's hitTest returns the deepest view
-/// at the point; the tap handling lives on an ancestor (the
-/// SwiftUI Button's own view, or a UIControl above it). At each
-/// ancestor: an enabled UIControl is pressed; an enabled
-/// UITapGestureRecognizer is fired through its own target-action
-/// (same KVC helper as fireTapGestureInView). Returns YES on the
-/// first trigger. Safety: if any ancestor up to the window is a
-/// UIScrollView, the hit is page content (a list cell), not the
-/// accessory — the accessory never lives inside a scroll view —
-/// so this point is refused outright. Only called with points in
-/// the accessory zone (left 70% of the width), so a transport
-/// button (right side) can never be fired.
-- (BOOL)fireTapAtWindowPoint:(CGPoint)point window:(UIWindow *)window {
-    UIView *hit = [window hitTest:point withEvent:nil];
-    if (!hit) return NO;
-    UIView *v = hit;
-    while (v && v != window) {
-        if ([v isKindOfClass:[UIScrollView class]]) return NO;
-        if ([v isKindOfClass:[UIControl class]]) {
-            UIControl *control = (UIControl *)v;
-            if (control.enabled) {
-                [control sendActionsForControlEvents:UIControlEventTouchUpInside];
-                return YES;
-            }
-            return NO;
-        }
-        for (UIGestureRecognizer *gr in v.gestureRecognizers) {
-            if ([gr isKindOfClass:[UITapGestureRecognizer class]] && gr.enabled) {
-                if ([self fireGestureRecognizer:gr]) return YES;
-            }
-        }
-        v = v.superview;
-    }
-    return NO;
-}
-
-/// v1.26: POSITION-BASED trigger for route 0 — the new primary.
-/// Hit-tests the window at the accessory's EXPECTED position
-/// instead of locating the accessory first. The locator can fail
-/// on cold start (cover not loaded, title deep in the SwiftUI
-/// tree) and then every route dies at "no accessory", even though
-/// the accessory is on screen and tappable — the native tap in
-/// the original style proves it. The accessory sits directly
-/// above the tab bar, so its zone is computed live from the tab
-/// bar's own frame: x = 25% of the window width (track summary,
-/// far from the transport buttons), y = several heights above
-/// the tab bar's top edge (the accessory is ~50-70pt tall).
-/// When the tab bar frame is not measurable, the bottom 110pt of
-/// the window is tried instead. Each candidate point goes through
-/// fireTapAtWindowPoint (walk-up trigger + scroll-view guard).
-/// Returns YES on the first trigger.
-- (BOOL)openNowPlayingViaPositionAtPoint:(CGPoint)pointInWindow
-                                    tabs:(UITabBarController *)tabs
-                                  window:(UIWindow *)window {
-    (void)pointInWindow; // the capsule sits lower than the accessory; the position is computed, not taken from the tap
-    CGFloat w = window.bounds.size.width;
-    CGFloat h = window.bounds.size.height;
-    if (w <= 0 || h <= 0) return NO;
-    CGFloat x = w * 0.25;
-    NSMutableArray<NSValue *> *points = [NSMutableArray array];
-    CGRect tabBarFrame = CGRectZero;
-    if (tabs.tabBar && tabs.tabBar.superview) {
-        tabBarFrame = [tabs.tabBar.superview convertRect:tabs.tabBar.frame toView:window];
-    }
-    BOOL tabBarSane = (tabBarFrame.size.height >= 20.0 && tabBarFrame.size.height <= 100.0 &&
-                       fabs(CGRectGetMaxY(tabBarFrame) - h) <= 10.0);
-    if (tabBarSane) {
-        CGFloat top = CGRectGetMinY(tabBarFrame);
-        for (NSNumber *dy in @[@-12.0, @-28.0, @-45.0, @-62.0]) {
-            [points addObject:[NSValue valueWithCGPoint:CGPointMake(x, top + dy.doubleValue)]];
-        }
-    } else {
-        for (NSNumber *dy in @[@-20.0, @-40.0, @-60.0, @-85.0]) {
-            [points addObject:[NSValue valueWithCGPoint:CGPointMake(x, h + dy.doubleValue)]];
-        }
-    }
-    for (NSValue *pv in points) {
-        CGPoint p = pv.CGPointValue;
-        if (p.x < 0 || p.x > w * 0.7 || p.y <= 0 || p.y >= h) continue;
-        if ([self fireTapAtWindowPoint:p window:window]) {
-            [self diagLog:@"TAP position trigger OK at (%.0f,%.0f)", p.x, p.y];
-            return YES;
-        }
-    }
-    return NO;
 }
 
 /// Route 0 (v9, main route): REVEAL AND WINDOW HIT-TEST. On tap it
@@ -4083,18 +3632,10 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     if (self.barHost) self.barHost.hidden = YES;
     [tabs.view layoutIfNeeded];
 
-    // v1.26: POSITION-BASED trigger first — it does not need the
-    // accessory to be located at all (the cold-start case where
-    // the locator fails). If it fires, the reveal is done.
-    BOOL triggered = NO;
-    if ([self openNowPlayingViaPositionAtPoint:pointInWindow tabs:tabs window:window]) {
-        triggered = YES;
-    }
-
     // Locate the accessory FRESH (it may have re-appeared with the
     // tab bar) and hit-test the WINDOW at its track-summary point.
+    BOOL triggered = NO;
     UIView *accessory = [self locateAccessoryInView:tabs.view];
-    NSString *locateHow = @"content";
     if (!accessory) {
         // v18: cold start, nothing has played yet — the accessory
         // is an empty bar (no cover, no title), so the content
@@ -4102,13 +3643,8 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         // only; the track area is still tappable even with no
         // content, and that is what the tap has to trigger.
         accessory = [self locateAccessoryByGeometryInView:tabs.view];
-        locateHow = @"geometry";
     }
-    if (!accessory) locateHow = @"NONE";
-    [self diagLog:@"TAP reveal locate=%@ acc=%p (%@) posTriggered=%d",
-        locateHow, accessory, accessory ? NSStringFromClass([accessory class]) : @"-",
-        triggered];
-    if (!triggered && accessory) {
+    if (accessory) {
         self.accessoryView = accessory;
         accessory.hidden = NO;
         accessory.alpha = 1.0;
@@ -4166,7 +3702,6 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         }
     }
     if (self.barHost) self.barHost.hidden = capsuleWasHidden;
-    [self diagLog:@"TAP reveal done triggered=%d", triggered];
     return triggered;
 }
 
@@ -4820,18 +4355,6 @@ __attribute__((constructor)) static void CodaTweakInit(void) {
         [center addObserver:manager
                    selector:@selector(installIfNeeded)
                        name:UIWindowDidBecomeVisibleNotification
-                     object:nil];
-        // v1.26: scrollCollapse foreground re-wire (background-return
-        // bug) — on both notifications, since the window can still be
-        // settling when the first one fires. The delayed re-runs
-        // inside cover the SwiftUI re-render.
-        [center addObserver:manager
-                   selector:@selector(rewireScrollCollapseAfterForegroundDelayed)
-                       name:UIApplicationWillEnterForegroundNotification
-                     object:nil];
-        [center addObserver:manager
-                   selector:@selector(rewireScrollCollapseAfterForegroundDelayed)
-                       name:UIApplicationDidBecomeActiveNotification
                      object:nil];
         // Live style switching from Settings.bundle / the fork's settings.
         [center addObserver:manager
