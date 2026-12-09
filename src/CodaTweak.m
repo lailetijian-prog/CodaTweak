@@ -552,14 +552,7 @@
 ///      info center with rate 1.0 even though nothing is playing
 ///      in this session. The capsule starts as play.fill, then
 ///      the first 1s timer tick flips it to pause.fill from the
-///      stale rate. Fix: read PlayerService.isPlaying (runtime-
-///      resolved getter, same pattern as togglePlayPause — symbol
-///      verified in beta1 and beta3) as the ground truth for the
-///      icon; fall back to the info-center rate only when it
-///      cannot be read. The getter is resolved separately from
-///      the playback addresses, so a missing isPlaying never
-///      disables direct playback, and a missing playback address
-///      never forces the stale rate.
+///      stale rate.
 ///   2. Tapping the capsule on cold start (nothing played) does
 ///      NOT open Now Playing. Diagnosis: every tap route goes
 ///      through locateAccessoryInView, whose content check needs
@@ -585,6 +578,42 @@
 ///      back) — now it puts it back to alpha 0 in Safari mode
 ///      instead of flashing the long bar until the next
 ///      heartbeat sweep.
+///  v18's fix (1) — reading PlayerService.isPlaying by calling
+///  its Swift getter address — CRASHED the app on launch (see
+///  v19 note below) and was removed. Fix (2) — the geometry
+///  fallback — is kept: it only runs on capsule tap, never at
+///  launch, and is not the crash cause.
+///
+///  v19 fix (2026-12-09, user report on v18 — the app crashes
+///  immediately on open after injecting v18; v17 was fine):
+///  DIAGNOSIS, verified by disassembling the beta1 and beta3
+///  binaries: the isPlaying getter symbol
+///  (_$s8CodaCore13PlayerServiceC9isPlayingSbvg, beta1
+///  0x1004b1400, beta3 0x100572c48 — the address was right) is
+///  NOT a plain (self in x0) -> Bool method like
+///  togglePlayPause. It is a 20-byte thunk that overwrites x0/x1
+///  with two metadata pointers and branches to a key-path read
+///  helper that takes the base object from x20 — a register the
+///  plugin never sets. Calling it as fn(svc) dereferences
+///  whatever garbage is in x20 -> EXC_BAD_ACCESS. The call ran
+///  in refreshNowPlaying, which executes during install and on
+///  every 1s timer tick, so the app crashed immediately on open.
+///  Both beta1 and beta3 getters have the identical thunk shape.
+///  Fix: the isPlaying symbol, its hard-coded address, its
+///  resolver and its call are ALL DELETED — no Swift getter is
+///  ever called for the icon again, and valueForKey: is never
+///  used either (a Swift class need not support KVO; an unknown
+///  key throws and crashes). The icon instead uses a SAFE
+///  stale-rate guard on public info-center data only: rate > 0
+///  is trusted only after this process has seen REAL playback —
+///  the track changed, or the elapsed time advanced between two
+///  refreshes. Until then the capsule stays on "not playing"
+///  (play triangle, which is also its creation default). A stale
+///  rate 1.0 with a frozen elapsed time and an unchanged title
+///  can never flip it to "playing". Once real playback is seen,
+///  the flag stays set for the session, so pause/resume and
+///  track changes follow the rate normally. The geometry
+///  fallback from v18 (2) is kept unchanged.
 ///  v17's bottom-region sweep, beta3 entry, scrollCollapse,
 ///  playback control, orientation split and dismissal
 ///  transition are untouched.
@@ -718,11 +747,6 @@ static const char * const kPlayerServicePreviousSymbol = "_$s8CodaCore13PlayerSe
 static const char * const kPlayerServiceNextPrefix = "_$s8CodaCore13PlayerServiceC";
 static const char * const kPlayerServiceNextContains = "advanceToNext";
 static const char * const kPlayerServiceNextSuffix = "13userInitiatedySb_tF";
-// v18: PlayerService.isPlaying getter (ground truth for the
-// play/pause icon — the info-center rate is stale on cold start).
-// Verified present in both beta1 (0x1004b1400) and beta3
-// (0x100572c48) symbol tables.
-static const char * const kPlayerServiceIsPlayingSymbol = "_$s8CodaCore13PlayerServiceC9isPlayingSbvg";
 
 // Build-15 fallback VM addresses (image base 0x100000000), verified
 // from the Mach-O symtab and disassembly (see ANALYSIS.md). ONLY valid
@@ -734,7 +758,6 @@ static const uintptr_t kPlayerServiceStorageVMAddr = 0x100ea6850ULL; // ACvpZ
 static const uintptr_t kPlayerTogglePlayPauseVMAddr = 0x1004b156cULL;
 static const uintptr_t kPlayerPreviousVMAddr       = 0x1004b1fa0ULL;
 static const uintptr_t kPlayerAdvanceNextVMAddr    = 0x1004c271cULL; // advanceToNext(userInitiated:)
-static const uintptr_t kPlayerServiceIsPlayingVMAddr = 0x1004b1400ULL; // v18: isPlaying getter (beta1)
 
 // Geometry, measured from Apple Music's collapsed bar (beta2, build 23).
 static const CGFloat kBarHeight = 49.0;          // middle capsule height
@@ -787,7 +810,6 @@ static UIVisualEffect *CodaGlassEffect(void) {
 
 typedef void (*CodaPlayerVoidFn)(id);
 typedef void (*CodaPlayerBoolFn)(id, BOOL);
-typedef BOOL (*CodaPlayerBoolGetterFn)(id); // v18: Swift Bool getter (isPlaying)
 
 /// Resolved runtime addresses (vmaddr + slide). 0 = not resolved.
 static uintptr_t gPlayerStorageAddr = 0;
@@ -797,13 +819,21 @@ static uintptr_t gPlayerAdvanceNextAddr = 0;
 static BOOL gPlayerAddressesResolved = NO;
 static BOOL gDirectPlaybackAvailable = NO;
 
-// v18: PlayerService.isPlaying getter address. Resolved separately
-// from the playback addresses (see CodaResolvePlayerIsPlaying): the
-// icon must never depend on toggle/previous/next resolving, and a
-// missing isPlaying must never disable direct playback.
-static uintptr_t gPlayerIsPlayingAddr = 0;
-static BOOL gPlayerIsPlayingResolved = NO;
-static BOOL gPlayerIsPlayingAvailable = NO;
+/// v19: stale-rate guard state for the capsule play/pause icon.
+/// MPNowPlayingInfoCenter can hold the PREVIOUS session's info
+/// (title + rate 1.0) even though nothing is playing in this
+/// session — trusting rate > 0 alone makes the capsule show
+/// "playing" on cold start. Rate > 0 is trusted only after this
+/// process has seen REAL playback: the track changed, or the
+/// elapsed time advanced between two refreshes. Until then the
+/// capsule stays on "not playing" (play triangle, which is also
+/// its creation default). Pure public info-center data — no Swift
+/// address, no valueForKey:, nothing that can crash. Once real
+/// playback is seen, the flag stays set for the session, so
+/// pause/resume and track changes follow the rate normally.
+static BOOL gCodaSeenRealPlayback = NO;
+static NSString *gCodaLastRawTitle = nil;
+static double gCodaLastElapsed = -1.0;
 
 /// Convert a Mach-O file offset to a pointer into the mapped image:
 /// find the segment whose file range contains the offset and translate
@@ -1048,56 +1078,6 @@ static void CodaPlayerCallBool(uintptr_t runtimeAddr, id svc, BOOL arg) {
     CodaPlayerBoolFn fn = (CodaPlayerBoolFn)runtimeAddr;
     if (!fn) return;
     fn(svc, arg);
-}
-
-/// v18: resolve the PlayerService.isPlaying getter, once. Same
-/// pattern as the playback methods (runtime symbol lookup first,
-/// validated to be real code in __TEXT; build-15 hard-coded
-/// address only when the running build really is build 15), but
-/// kept SEPARATE from CodaResolvePlayerAddresses: a missing
-/// isPlaying must never disable direct playback, and a missing
-/// playback address must never force the icon back to the stale
-/// info-center rate. Safe to call on any thread; the result is
-/// cached. The actual call happens on the main thread
-/// (PlayerService is @MainActor).
-static BOOL CodaResolvePlayerIsPlaying(void) {
-    if (gPlayerIsPlayingResolved) return gPlayerIsPlayingAvailable;
-    gPlayerIsPlayingResolved = YES;
-    uintptr_t addr = CodaLookupSymbolInMainBinary(kPlayerServiceIsPlayingSymbol);
-    if (addr && CodaAddressIsInTextSegment(addr)) {
-        gPlayerIsPlayingAddr = addr;
-        gPlayerIsPlayingAvailable = YES;
-        return YES;
-    }
-    NSString *version = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"];
-    if ([version isEqualToString:kCodaBundleVersion] && kPlayerServiceIsPlayingVMAddr != 0) {
-        uintptr_t slide = (uintptr_t)_dyld_get_image_vmaddr_slide(0);
-        uintptr_t fb = kPlayerServiceIsPlayingVMAddr + slide;
-        if (CodaAddressIsInTextSegment(fb)) {
-            gPlayerIsPlayingAddr = fb;
-            gPlayerIsPlayingAvailable = YES;
-            return YES;
-        }
-    }
-    return NO;
-}
-
-/// v18: PlayerService.isPlaying, or nil when it cannot be read
-/// (getter address did not resolve, singleton not initialised yet,
-/// or not on the main thread — PlayerService is @MainActor). The
-/// getter is a plain Swift Bool property accessor (self in x0,
-/// Bool in x0), same call shape as togglePlayPause. Nil means
-/// "unknown": the caller must fall back to the info-center rate,
-/// never assume a value.
-static NSNumber *CodaPlayerServiceIsPlayingNumber(void) {
-    if (![NSThread isMainThread]) return nil;
-    if (!CodaResolvePlayerIsPlaying()) return nil;
-    if (!CodaResolvePlayerAddresses()) return nil; // need the singleton storage
-    id svc = CodaPlayerServiceInstance();
-    if (!svc || gPlayerIsPlayingAddr == 0) return nil;
-    CodaPlayerBoolGetterFn fn = (CodaPlayerBoolGetterFn)gPlayerIsPlayingAddr;
-    if (!fn) return nil;
-    return [NSNumber numberWithBool:fn(svc)];
 }
 
 #pragma mark - iOS 26 tab-bar hiding (runtime, no compile-time reference)
@@ -3890,16 +3870,39 @@ static void collectAccessibleElementsInView(UIView *view,
         self.coverView.image = nil;
     }
     NSNumber *rate = info[MPNowPlayingInfoPropertyPlaybackRate];
-    BOOL playing = rate && [rate doubleValue] > 0.0;
-    // v18: prefer the app's own player state. The info-center rate
-    // is stale on cold start — the last session's now-playing info
-    // survives in the system info center with rate 1.0 even though
-    // nothing is playing in this session — which made the capsule
-    // show "playing" (pause icon) before any music had played.
-    // PlayerService.isPlaying is the ground truth; fall back to
-    // the rate only when it cannot be read.
-    NSNumber *realPlaying = CodaPlayerServiceIsPlayingNumber();
-    if (realPlaying) playing = [realPlaying boolValue];
+    BOOL ratePlaying = rate && [rate doubleValue] > 0.0;
+    // v19: stale-rate guard (see gCodaSeenRealPlayback above).
+    // The info-center rate can be 1.0 with a title left over from
+    // the previous session even though nothing is playing in this
+    // one — trusting it alone flips the capsule to "playing" on
+    // cold start. Only trust rate > 0 once this process has seen
+    // REAL playback: the track changed, or the elapsed time
+    // advanced between two refreshes. A stale rate has a frozen
+    // elapsed time and an unchanged title, so it can never pass.
+    // (v18 tried reading PlayerService.isPlaying by calling its
+    // Swift getter address — that getter is a key-path thunk that
+    // takes its object from x20, not x0, so the call crashed the
+    // app on launch. Deleted; never call a Swift getter address
+    // for the icon again.)
+    NSString *rawTitle = info[MPMediaItemPropertyTitle];
+    BOOL hasRealTitle = rawTitle.length > 0;
+    BOOL playing = NO;
+    if (ratePlaying && hasRealTitle) {
+        BOOL titleChanged = gCodaLastRawTitle != nil && ![rawTitle isEqualToString:gCodaLastRawTitle];
+        NSNumber *elapsedNum = info[MPNowPlayingInfoPropertyElapsedPlaybackTime];
+        BOOL elapsedAdvanced = NO;
+        if (elapsedNum) {
+            double elapsed = [elapsedNum doubleValue];
+            if (gCodaLastElapsed >= 0 && elapsed > gCodaLastElapsed) elapsedAdvanced = YES;
+            gCodaLastElapsed = elapsed;
+        }
+        if (titleChanged || elapsedAdvanced) gCodaSeenRealPlayback = YES;
+        playing = gCodaSeenRealPlayback;
+        // Only track the title while rate > 0: a title change that
+        // happens while paused must still count as "changed" when
+        // the user presses play afterwards.
+        gCodaLastRawTitle = [rawTitle copy];
+    }
     NSString *symbol = playing ? @"pause.fill" : @"play.fill";
     [self.playPauseButton setImage:[UIImage systemImageNamed:symbol]
                           forState:UIControlStateNormal];

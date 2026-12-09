@@ -2,7 +2,7 @@
 
 目标：官方 Coda **0.1.6-beta1（build 15）**，bundle `wow.caicai.coda`，最低 iOS 16.0。不越狱：dylib 在打包时注入 IPA，安装时整个包重新签名（AltStore/SideStore）。
 
-## 状态（2026-12-09，v18 已重写，待 CI 编译）
+## 状态（2026-12-09，v19 已重写，待 CI 编译）
 
 - [x] 分析（`ANALYSIS.md`）——可行（带条件）。
 - [x] **地址验证（独立复核）**——所有 PlayerService 地址都用本地解析器从 Mach-O 符号表重新推导，并经反汇编确认。分析里有一处错误，已纠正（见下）。
@@ -38,8 +38,9 @@
 - [x] **v16 dylib 已编译并交付（2026-12-09）**，但真机上报：冷启动还是重叠，转横屏才能消除，偶尔点播放也能消除（见“v16 的冷启动重叠 + v17 的 1 项修复”）。
 - [x] **v17 已重写**：从 v16 出发、只修 Safari 底部重叠——不再依赖定位器认 accessory，改成底部区域按 frame 粗筛、全部藏掉（见下节）。beta3 入口、滚动收缩、播放控制、横竖屏分流、退出播放页过渡，一行没动。
 - [x] **v17 dylib 已编译并交付（2026-12-09）**，用户确认：**底部已经没有重叠了**，很不错了。但真机上报 2 个冷启动问题（见“v17 的冷启动 2 个问题 + v18 的 2 项修复”）。
-- [x] **v18 已重写**：从 v17 出发、只修冷启动 2 个问题——胶囊播放状态改读 PlayerService.isPlaying（真值）、点胶囊进播放页在冷启动时加几何兜底定位（见下节）。v17 的底部扫法、beta3 入口、滚动收缩、播放控制、横竖屏分流、退出播放页过渡，一行没动。
-- [ ] CI 编译 v18 dylib（macos-15）。
+- [x] **v18 已废弃（2026-12-09）**：注入完打开 App 直接闪退。原因已确认（见“v18 的闪退 + v19 的 2 项修复”）：`PlayerService.isPlaying` 的 getter 地址是对的，但它不是普通的 `(self in x0) -> Bool` 方法，而是一个 key-path thunk（对象从 x20 取，插件从没设过 x20），一调就 EXC_BAD_ACCESS。v18 不发。
+- [x] **v19 已重写**：从 v17 出发（v18 的 isPlaying 调用整个删掉），只加两处——v18 的几何兜底定位（它是对的，只在点胶囊时触发）和播放状态的**安全陈旧速率守卫**（只用公开 info-center 数据，不调任何 Swift getter 地址、不碰 valueForKey:）。v17 的底部扫法、beta3 入口、滚动收缩、播放控制、横竖屏分流、退出播放页过渡，一行没动。
+- [ ] CI 编译 v19 dylib（macos-15）。
 - [ ] 真机验证（清单见“安装（给用户）”一节）。
 - [ ] 注入由用户自己做（不代劳）。
 
@@ -566,6 +567,58 @@ v17：**已经很不错了，底部已经没有重叠了**。但还有两个问�
 v17 的底部区域扫法、beta3 入口、滚动收缩、播放控制（顺序和地址都不动）、横竖屏分流、退出播放页过渡，一行没动。`hideAccessory` / `locateAccessoryInView` 本身一行没动（主定位器只做了几何抽取，行为不变）。
 
 **自检**：括号平衡（`{`/`}` 407/407、`(`/`)` 1604/1604、`[`/`]` 696/696）；v17→v18 的 diff 只有文件头 v18 说明、isPlaying 符号常量 + VM 兜底地址、Bool getter 类型 + 三个全局量、isPlaying 解析 + 读取两个函数、`refreshNowPlaying` 里的真值覆盖、`viewLooksLikeAccessory` 的几何抽取、几何兜底定位器四个方法、reveal 路的兜底调用 + 恢复时 alpha 0 这几处；主定位器、播控、扫法、入口一行没动；新代码里没有 `removeFromSuperview` / `collectAccessories`。
+
+## v18 的闪退 + v19 的 2 项修复（2026-12-09，用户试 v18 后反馈）
+
+### 用户反馈
+
+v18 注入完，打开 App **直接闪退**。v17 是好的（底部没重叠），v18 一注入就闪退，所以闪退就是 v18 新加的东西引起的。
+
+### 诊断：闪退原因已确认（反汇编核实）
+
+v18 的两处新东西里，几何兜底定位只在**点胶囊**时触发，不是在打开时，不可能是打开就闪退的原因。闪退的是另一处——**直接调用 `PlayerService.isPlaying` 的 Swift getter 地址**。
+
+v18 的假设是错的：getter 符号 `_$s8CodaCore13PlayerServiceC9isPlayingSbvg` 的地址是对的（beta1 `0x1004b1400`、beta3 `0x100572c48`，符号表里核实存在），但它**不是**一个普通的 `(self in x0) -> Bool` 方法（`togglePlayPause` / `previous` / `advanceToNext` 是这种形状，插件调它们没问题）。反汇编证明它是一个 **20 字节的 thunk**：
+
+```
+adrp x0, #...; add x0, x0, #...   ; x0 = 元数据指针 1
+adrp x1, #...; add x1, x1, #...   ; x1 = 元数据指针 2
+b    #0x1003bf068                  ; 跳到 key-path 读取 helper
+```
+
+这个 thunk 把调用方传进来的 `self`（x0）直接丢掉，改传两个元数据指针；跳过去的 helper 把**基对象从 x20 取**（`mov x0, x20`）——x20 是插件从没设过的寄存器，里面是调用点留下的垃圾值。helper 拿垃圾值当对象做 key-path 读取 → 解引用垃圾地址 → **EXC_BAD_ACCESS**。beta1 和 beta3 的 getter 是**完全相同的 thunk 形状**（都已反汇编核实），所以两个版本都会闪退。
+
+调用时机也对得上：`refreshNowPlaying` 在安装时就跑一次（`[self refreshNowPlaying]`），之后每 1 秒定时器再跑一次，里面 `CodaPlayerServiceIsPlayingNumber()` 第一行就调这个 getter——App 一打开就崩。
+
+教训：**符号地址对 ≠ 调用约定对**。Swift 的 property getter 不一定是 `(self in x0)` 的普通方法——`@Published` / Observation 的 getter 可能是 key-path thunk，对象根本不在 x0。以后再也不直接调 Swift 的 getter 地址。
+
+### 修法 1：isPlaying 的直接调用整个删掉
+
+- `kPlayerServiceIsPlayingSymbol`、`kPlayerServiceIsPlayingVMAddr`、`CodaPlayerBoolGetterFn` 类型、`gPlayerIsPlayingAddr/Resolved/Available` 三个全局量、`CodaResolvePlayerIsPlaying`、`CodaPlayerServiceIsPlayingNumber`——**全部删掉**，一个不留。`refreshNowPlaying` 里用它覆盖播放状态的那几行也删掉。
+- 也不用 `valueForKey:@"isPlaying"` 去碰它：Swift 类不一定支持 KVO，`valueForKey:` 遇到不存在的 key 会抛 `NSUnknownKeyException`，一样闪退。
+- 播放控制（`togglePlayPause` / `previous` / `advanceToNext`）**不动**：那三个是普通方法形状，v2–v17 一直调，没问题。
+
+### 修法 2：播放状态改用安全的陈旧速率守卫（只用公开 info-center 数据）
+
+冷启动播放状态显示错的问题（v18 想修的那个）还在，改用**不调任何地址**的办法修：
+
+- 胶囊创建时默认就是 `play.fill`（未播放），这点本来就是对的，不动。
+- `refreshNowPlaying` 里，速率 `> 0` 不再直接等于“播放中”。只有**本进程见过真实播放**之后，速率才可信。真实播放的证据有两个（任一即可）：
+  - **曲目变了**：这次刷新读到的原始标题和上次刷新读到的不一样（第一次刷新不算——冷启动第一眼看到的陈旧标题不能当证据）；
+  - **播放进度前进了**：`MPNowPlayingInfoPropertyElapsedPlaybackTime` 比上次刷新读到的变大了。
+- 陈旧速率通不过这两条：冷启动的陈旧信息标题固定、进度冻结，永远翻不成“播放中”，胶囊保持未播放。
+- 一旦见过真实播放，标志位在本进程内一直保留，暂停/恢复、切歌都按速率正常显示（恢复同一首歌时进度会前进，立刻就能确认；切歌时标题会变，也能确认）。点胶囊上的播放键后，`performPlayerAction` 里 0.5 秒后的那次 `refreshNowPlaying` 就会看到进度前进，图标在半秒内翻成播放中，不用等 1 秒定时器。
+- 标题只在“速率 > 0 且有真实标题”时才记录：暂停时切歌，标题变化不会被“消费”掉，按播放后仍能靠标题变化确认。
+
+### 保留的东西：v18 的几何兜底定位
+
+v18 的修法 2（reveal 路的几何兜底定位 + 恢复时 alpha 0）**原样保留**：它只在点胶囊时触发，和闪退无关，而且它修的是“冷启动没放音乐时点胶囊进不了播放页”那个问题。`viewLooksLikeAccessory` 的几何抽取（行为不变）、`locateAccessoryByGeometryInView` 等四个方法、reveal 路的兜底调用、恢复时 alpha 0，一行没动。
+
+### 没动的东西
+
+v17 的底部区域扫法、beta3 入口、滚动收缩、播放控制（顺序和地址都不动）、横竖屏分流、退出播放页过渡，一行没动。`hideAccessory` / `locateAccessoryInView` 主定位器一行没动。
+
+**自检**：括号平衡（`{`/`}` 404/404、`(`/`)` 1585/1585、`[`/`]` 695/695）；v17→v19 的 diff 只有文件头 v19 说明、安全守卫的三个全局量、`viewLooksLikeAccessory` 的几何抽取、几何兜底定位器四个方法、reveal 路的兜底调用 + 恢复时 alpha 0、`refreshNowPlaying` 里的安全守卫这几处；**没有任何 isPlaying 的代码残留**（只剩注释里写明的删除记录）；主定位器、播控、扫法、入口一行没动；新代码里没有 `removeFromSuperview` / `collectAccessories` / `removeAccessory`。
 
 ## v2 的底部灰带问题（已确认，v3 已修掉）
 
