@@ -2,7 +2,7 @@
 
 目标：官方 Coda **0.1.6-beta1（build 15）**，bundle `wow.caicai.coda`，最低 iOS 16.0。不越狱：dylib 在打包时注入 IPA，安装时整个包重新签名（AltStore/SideStore）。
 
-## 状态（2026-12-09，v23 已重写，待 CI 编译）
+## 状态（2026-12-09，v24，待 CI 编译）
 
 - [x] 分析（`ANALYSIS.md`）——可行（带条件）。
 - [x] **地址验证（独立复核）**——所有 PlayerService 地址都用本地解析器从 Mach-O 符号表重新推导，并经反汇编确认。分析里有一处错误，已纠正（见下）。
@@ -45,7 +45,9 @@
 - [x] **v21 已废弃（2026-12-09）**：从 v20 出发改导航栏子视图（tag 9003），beta3 上还是一样没有入口。v21 不发。
 - [x] **v22 已废弃（2026-12-09）**：从 v21 出发改窗口按钮（tag 9004），beta3 上还是没有入口。v22 不发。
 - [x] **v23 已重写**：**从 v19 出发**（v19 是主人确认过 beta1 能用的版本），v20/v21/v22 的三条入口尝试全部不带过来；只加一处——**双指长按（两根手指按住约 0.6 秒）跳出插件设置**（见下节）。v19 的 beta1 入口、底部扫法、冷启动播放状态安全守卫、几何兜底定位，一行没动。
-- [ ] CI 编译 v23 dylib（macos-15）。
+- [x] **v23 dylib 已编译并交付（2026-12-09）**，但真机上报：双指长按在 beta1 上可以跳出插件设置，在 beta3 上没反应（见“v23 的双指长按 + v24 的 1 项修复”）。
+- [x] **v24 已重写**：从 v23 出发、只修双指长按在 beta3 上没反应——手势改挂到**所有窗口**（每窗口一个实例）+ 设 delegate 允许同时识别 + 打开设置页时从所有窗口找真正的顶层控制器（见下节）。v23 的其他东西、v19 的底栏和 beta1 入口，一行没动。
+- [ ] CI 编译 v24 dylib（macos-15）。
 - [ ] 真机验证（清单见“安装（给用户）”一节）。
 - [ ] 注入由用户自己做（不代劳）。
 
@@ -646,6 +648,35 @@ v19 在 beta1 上能用，但 beta3 上还是找不到入口。v20（根视图�
 v19 的底部区域扫法、冷启动播放状态安全守卫、几何兜底定位、滚动收缩、播放控制、横竖屏分流、退出播放页过渡，一行没动。
 
 **自检**：括号平衡（`{`/`}` 411/411、`(`/`)` 1625/1625、`[`/`]` 712/712）；v19→v23 的 diff 只有文件头 v23 说明、`twoFingerLongPress` 属性、`ensureTwoFingerLongPress` / `handleTwoFingerLongPress:` 两个方法、`installIfNeeded` 和 1 秒定时器里的两处调用这几处，**只有一处注释改写、零代码删除**；新代码里没有 tag 9002/9003/9004、没有 `removeFromSuperview` / `collectAccessories` / `removeAccessory` / `isPlaying`。
+
+## v23 的双指长按 + v24 的 1 项修复（2026-12-09，用户说 beta3 上双指长按没反应）
+
+### 用户反馈
+
+v23 的双指长按在 beta1 上可以跳出插件设置，在 0.1.6-beta3 上没反应。用户问需要什么——beta3 的 IPA 她已经给过了（不用再要）。
+
+### 诊断：为什么 beta1 行、beta3 不行
+
+二进制对比（beta1 build 15 vs beta3 build 18，两个 IPA 的主程序都直接解析了符号表和 strings）**没有发现 beta3 加了新的手势识别器、新的窗口类、新的 UIScene 配置，也没有 pinch/双指手势**——beta3 新加的是 `NowPlayingTouchShield`（仅在播放页）、`PlaylistSearchScrollGesture`（仅在歌单搜索页）、`SceneScrollProbe` 和重建的 Aggregate 主页（推荐/探索/音乐库），没有一个是主界面上的双指手势拦截器。所以失败不在 App 加了什么，而在 v23 手势自身的两个短板，beta3 的新版主页正好把它们都踩中了：
+
+1. **只挂 key window**：v23 只把手势挂到 `keyWindow` 上。beta3 可能把界面放在非 key 窗口里（v7 早就发现 beta3 会在自己的窗口里 present 内容），这时 key window 上的手势永远收不到触摸——beta1 上 key window 就是触摸窗口，所以能用；beta3 上不是，所以没反应。决定性的。
+2. **没有 delegate、不允许同时识别**：v23 的手势没有设 delegate，插件里根本没有 `shouldRecognizeSimultaneouslyWithGestureRecognizer:`。UIKit 默认不允许同时识别：beta3 重建的主页是全屏 SwiftUI ScrollView，0.6 秒按住期间手指难免有轻微漂移，滚动视图的 pan 识别器先进入 Began，就会把长按强制判失败——长按还没到 0.6 秒就死了。beta1 的旧版主页没这么敏感，所以能用。
+
+另外 `topViewController`（打开设置页时找顶层控制器）也只看 key window，beta3 上可能返回一个不在窗口层级里的控制器，导致模态弹出悄悄失败——这是第三个同类短板，一并修掉。
+
+### 修法：只改双指长按这一处
+
+- **挂到所有窗口**：`ensureTwoFingerLongPress` 改成遍历 `UIApplication.sharedApplication.windows`，**每窗口一个独立实例**（一个手势识别器只能挂一个视图），共用同一个 handler；1 秒定时器每轮都同步一次，窗口没了就剪掉对应的实例，新窗口出现就补上。
+- **设 delegate + 允许同时识别**：每个实例的 `delegate = self`，新增 `gestureRecognizer:shouldRecognizeSimultaneouslyWithGestureRecognizer:`——双指长按（`numberOfTouchesRequired == 2` 的 `UILongPressGestureRecognizer`）返回 YES，其他手势保持默认 NO。这样滚动视图的 pan 先开始了，长按也不会被判失败，0.6 秒一到照样触发。同时 `shouldReceiveTouch:` 里加了守卫：播放/暂停按钮的排除只对胶囊自己的 pan/tap 生效，永远不拦双指长按的一根手指。
+- **防重复打开**：两个窗口的手势可能为同一次按压各触发一次，handler 里加 `pluginSettingsOpening` 在途标志（1 秒后自动清掉），并补了一个已打开判断——模态弹出会把设置页包在 `UINavigationController` 里，`topViewController` 返回的是那个导航控制器，旧判断认不出来，现在也认了。
+- **`topViewController` 搜所有窗口**：打开设置页时从所有窗口找真正的顶层控制器，优先 key window，key window 没有根控制器时用其他窗口的——beta3 上再也不会因为顶层控制器不在窗口层级里而悄悄弹不出。
+- **无视版本号**：修法不依赖任何 beta3 特有的类名、版本号、设置页结构。
+
+### 没动的东西
+
+v23 的手势参数（双指、0.6 秒、`cancelsTouchesInView = NO`、只在 `Began` 触发一次）、v19 的底部区域扫法、冷启动播放状态安全守卫、几何兜底定位、滚动收缩、播放控制、横竖屏分流、退出播放页过渡、beta1 入口，一行没动。
+
+**自检**：括号平衡（`{`/`}` 417/417、`(`/`)` 1659/1659、`[`/`]` 727/727）；v23→v24 的 diff 只有文件头 v24 说明、双指手势属性改成每窗口实例集合 + 在途标志、`ensureTwoFingerLongPress` 重写、`handleTwoFingerLongPress:` 加在途标志和模态已打开判断、`shouldReceiveTouch:` 加双指守卫、新增 `shouldRecognizeSimultaneouslyWithGestureRecognizer:`、`topViewController` 改搜所有窗口这几处；新代码里没有 `removeFromSuperview` / `collectAccessories` / `removeAccessory` / `isPlaying`。
 
 ## v2 的底部灰带问题（已确认，v3 已修掉）
 

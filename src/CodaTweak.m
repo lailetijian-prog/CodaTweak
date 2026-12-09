@@ -1378,13 +1378,17 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 @property (nonatomic, assign) NSInteger installRetryCount;
 @property (nonatomic, strong) NSTimer *settingsEntryTimer; // polls for the Settings page
 // v23: TWO-finger long-press entry (a UILongPressGestureRecognizer
-// with numberOfTouchesRequired = 2, ~0.6s, attached to the key
-// window). This is NOT the v9 single-finger long-press (capsule /
-// native tab bar) that the user asked to delete — that one stays
-// deleted. Two fingers + hold opens the same "底栏样式" plugin
-// settings page as the "x插件" entry. Held strongly so it can be
-// re-attached if the key window changes.
-@property (nonatomic, strong) UILongPressGestureRecognizer *twoFingerLongPress;
+// with numberOfTouchesRequired = 2, ~0.6s). This is NOT the v9
+// single-finger long-press (capsule / native tab bar) that the user
+// asked to delete — that one stays deleted. Two fingers + hold opens
+// the same "底栏样式" plugin settings page as the "x插件" entry.
+// v24: one recogniser PER WINDOW (beta3 may show its UI in a
+// non-key window — v7 already found beta3 presenting in its own
+// window — so a key-window-only recogniser can miss every touch),
+// all sharing one handler; pluginSettingsOpening guards against
+// two of them firing for a single press.
+@property (nonatomic, strong) NSMutableSet<UILongPressGestureRecognizer *> *twoFingerLongPresses;
+@property (nonatomic, assign) BOOL pluginSettingsOpening;
 // v9: the long-press style switchers are DELETED (capsule + native
 // tab bar) at the user's request — entry is the Settings page
 // "x插件" button and system Settings only. (v23 adds a TWO-finger
@@ -1655,8 +1659,9 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     if (!tabs) return; // not ready yet; the retry timer / next activation retries
     self.tabBarController = tabs;
 
-    // v23: attach the two-finger long-press entry (re-attached by
-    // the 1s timer too, so a key-window change is recovered).
+    // v23/v24: attach the two-finger long-press entry (one
+    // recogniser per window, re-attached by the 1s timer too, so a
+    // window change is recovered).
     [self ensureTwoFingerLongPress];
     [self applyCurrentStyle];
 }
@@ -2666,11 +2671,23 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 }
 
 /// Topmost view controller in the key window, for presenting the picker.
+/// Topmost view controller, for presenting the picker.
+/// v24: searches ALL windows, preferring the key window — beta3
+/// may present its UI in a non-key window (v7 already found beta3
+/// presenting in its own window), so a key-window-only walk can
+/// return a controller that is not in the window hierarchy and the
+/// modal presentation silently does nothing.
 - (UIViewController *)topViewController {
-    UIWindow *window = [self keyWindow];
-    UIViewController *vc = window.rootViewController;
-    while (vc.presentedViewController) vc = vc.presentedViewController;
-    return vc;
+    UIWindow *key = [self keyWindow];
+    UIViewController *fallback = nil;
+    for (UIWindow *window in [UIApplication sharedApplication].windows) {
+        UIViewController *vc = window.rootViewController;
+        if (!vc) continue;
+        while (vc.presentedViewController) vc = vc.presentedViewController;
+        if (window == key) return vc;
+        if (!fallback) fallback = vc;
+    }
+    return fallback;
 }
 
 #pragma mark - Settings-page entry (v3 nav-bar button, v7 detection)
@@ -3061,27 +3078,47 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 
 #pragma mark - Two-finger long-press entry (v23)
 
-/// Attach the two-finger long-press entry to the current key
-/// window (once per window). The recogniser lives on the WINDOW,
-/// not on any app view, so no SwiftUI re-render, view-hierarchy
-/// change or Coda version difference can remove it — it is the
-/// entry that does not depend on the Settings page at all.
-/// Re-attached by installIfNeeded and by the 1s timer tick, so a
-/// key-window change is recovered within a second. Cheap: when
-/// already attached to the current key window this is a pointer
-/// comparison and returns immediately.
+/// Attach the two-finger long-press entry to EVERY window (one
+/// recogniser per window — a recogniser can only be attached to one
+/// view). v23 attached it to the key window only; on beta3 that
+/// misses every touch when the UI lives in a non-key window (v7
+/// already found beta3 presenting in its own window), which is why
+/// the entry worked on beta1 and did nothing on beta3. All
+/// instances share one handler; the in-flight guard in the handler
+/// stops two of them firing for a single press. Re-synced by
+/// installIfNeeded and by the 1s timer tick, so a window change is
+/// recovered within a second. Cheap: windows that already have one
+/// of our recognisers are skipped by pointer comparison.
+/// v24: each recogniser gets delegate = self so the scroll view's
+/// pan recognizer cannot kill it (see
+/// shouldRecognizeSimultaneouslyWithGestureRecognizer: below) —
+/// on beta3's rebuilt main pages the pan begins on unavoidable
+/// finger drift during the 0.6s hold, and with no delegate UIKit's
+/// default (no simultaneous recognition) forces the long-press to
+/// fail before it ever fires.
 - (void)ensureTwoFingerLongPress {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self ensureTwoFingerLongPress]; });
         return;
     }
     if (!self.enabled) return;
-    UIWindow *window = [self keyWindow];
-    if (!window) return;
-    UILongPressGestureRecognizer *gr = self.twoFingerLongPress;
-    if (gr && gr.view == window) return; // already attached here
-    if (!gr) {
-        gr = [[UILongPressGestureRecognizer alloc]
+    if (!self.twoFingerLongPresses) self.twoFingerLongPresses = [NSMutableSet set];
+    NSArray<UIWindow *> *windows = [UIApplication sharedApplication].windows;
+    // Prune recognisers whose window is gone.
+    NSMutableSet *dead = [NSMutableSet set];
+    for (UILongPressGestureRecognizer *gr in self.twoFingerLongPresses) {
+        if (!gr.view || ![windows containsObject:gr.view]) [dead addObject:gr];
+    }
+    [self.twoFingerLongPresses minusSet:dead];
+    // One recogniser per live window that doesn't have one yet.
+    for (UIWindow *window in windows) {
+        if (!window) continue;
+        BOOL has = NO;
+        for (UILongPressGestureRecognizer *gr in self.twoFingerLongPresses) {
+            if (gr.view == window) { has = YES; break; }
+        }
+        if (has) continue;
+        UILongPressGestureRecognizer *gr = [[UILongPressGestureRecognizer alloc]
               initWithTarget:self action:@selector(handleTwoFingerLongPress:)];
         // TWO fingers (this is what makes it different from the
         // deleted v9 single-finger long-press on the capsule /
@@ -3093,10 +3130,10 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         // Do not steal touches: a two-finger hold must never
         // cancel a scroll or drag in the app underneath.
         gr.cancelsTouchesInView = NO;
-        self.twoFingerLongPress = gr;
+        gr.delegate = self;
+        [window addGestureRecognizer:gr];
+        [self.twoFingerLongPresses addObject:gr];
     }
-    [gr.view removeGestureRecognizer:gr];
-    [window addGestureRecognizer:gr];
 }
 
 /// Two-finger long press fired — open the plugin settings page,
@@ -3108,10 +3145,25 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 - (void)handleTwoFingerLongPress:(UILongPressGestureRecognizer *)gr {
     if (gr.state != UIGestureRecognizerStateBegan) return;
     if (!self.enabled) return;
+    // v24: one press can fire two recognisers (one per window) in
+    // the same run-loop turn — the second must not open a second
+    // copy. The flag is cleared 1s later; by then the presented
+    // page itself makes the guards below return.
+    if (self.pluginSettingsOpening) return;
     UIViewController *top = [self topViewController];
     if ([top isKindOfClass:[CodaPluginSettingsViewController class]]) return;
     UIViewController *navTop = top.navigationController.topViewController;
     if ([navTop isKindOfClass:[CodaPluginSettingsViewController class]]) return;
+    // v24: the modal presentation wraps the page in a
+    // UINavigationController, so topViewController returns that nav
+    // controller (not the page itself) — check inside it too.
+    if ([top isKindOfClass:[UINavigationController class]] &&
+        [[(UINavigationController *)top topViewController] isKindOfClass:[CodaPluginSettingsViewController class]]) return;
+    self.pluginSettingsOpening = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        weakSelf.pluginSettingsOpening = NO;
+    });
     UIViewController *settingsVC = [self findSettingsViewController];
     if (settingsVC) {
         [self pushPluginSettingsFromSettingsVC:settingsVC];
@@ -3206,8 +3258,30 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 /// The pan must not steal touches that start on the play/pause button.
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
        shouldReceiveTouch:(UITouch *)touch {
+    // v24: the play/pause exclusion is only for the capsule's own
+    // pan/tap — never starve the two-finger entry of a touch (a
+    // finger landing on the play/pause button must still count
+    // towards the two fingers).
+    if ([gestureRecognizer isKindOfClass:[UILongPressGestureRecognizer class]] &&
+        gestureRecognizer.numberOfTouchesRequired == 2) return YES;
     if ([touch.view isDescendantOfView:self.playPauseButton]) return NO;
     return YES;
+}
+
+/// v24: the two-finger long-press must survive other recognisers
+/// beginning first. On beta3's rebuilt main pages the scroll view's
+/// pan recognizer begins on unavoidable finger drift during the
+/// 0.6s hold; with no delegate UIKit's default (no simultaneous
+/// recognition) forces the long-press to fail before it ever fires
+/// — which is why the entry worked on beta1 and did nothing on
+/// beta3. Returning YES here lets it fire anyway. This only ever
+/// applies to the two-finger entry (its numberOfTouchesRequired
+/// identifies it); the capsule pan/tap keep the default NO.
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
+    if ([gestureRecognizer isKindOfClass:[UILongPressGestureRecognizer class]] &&
+        gestureRecognizer.numberOfTouchesRequired == 2) return YES;
+    return NO;
 }
 
 #pragma mark - Capsule gestures and actions
