@@ -62,11 +62,62 @@
 //      (tabBar.items[0].image = 推荐, items[2].image = 音乐库) and
 //      uses those, so the icons are Coda's originals by construction.
 //
-//  STYLE SWITCHING (v4) — four ways, so the user can always get back:
-//   - Long-press the middle capsule (Safari style).
+//  v5 fixes (2026-12-09, user report: tap capsule / swipe crashes):
+//   1. CRASH — tap capsule / swipe left-right crashed. Three causes,
+//      all fixed: (a) the accessibility collectors walked the WHOLE
+//      tabBarController.view when the accessory was not located, and
+//      recursed into BOTH accessibilityElements and subviews with no
+//      visited-set and no cap — exponential blow-up on a SwiftUI
+//      hierarchy (stack overflow). Now every collection is restricted
+//      to the accessory subtree, has a visited set and a 2000-visit
+//      budget. (b) openNowPlaying fell back to candidates.firstObject
+//      — a RANDOM button anywhere in the app. Now it only activates a
+//      positively identified track element (hint "打开正在播放" or
+//      label == track title); otherwise it does nothing. (c) the
+//      advanceToNext shape match never verified the address was real
+//      code. Now every resolved PlayerService address is validated:
+//      the three method addresses must lie in the main image's __TEXT
+//      segment, the storage address in __DATA/__DATA_CONST; anything
+//      else is rejected and direct playback is disabled.
+//   2. Playback priority flipped (v5): accessibility FIRST (activate
+//      the real accessory buttons — pure public API, cannot crash on
+//      a wrong address); direct-address calls only when the addresses
+//      passed __TEXT validation; if neither works, do nothing.
+//   3. Settings entry is now "x插件" (v5): a nav-bar button on the
+//      LEFT of Coda's Settings page that opens a second-level menu —
+//      a real UIKit settings page (grouped table) mirroring the
+//      fork's Settings > 杂项 > 底栏样式: title "底栏样式", segmented
+//      picker 原始版本 / 滚动收缩 / Safari 风格, caption "Safari
+//      风格：竖屏底栏收成小胶囊，左推荐、右音乐库，中间上划进探索".
+//      Tapping Safari shows the fork's confirmation dialog
+//      ("Safari 风格底栏" / "向上滑动播放胶囊进入探索页" / 确认开启 /
+//      取消; cancel keeps the previous style). Long-press (capsule
+//      and tab bar) and Settings.bundle still open the same page /
+//      switch styles as backup entries.
+//   4. Self-checks (v5, against the fork's build 24/26/27 fixes):
+//      scroll-collapse shows the official app's own native mini
+//      player (restored untouched, subtitle as the app renders it);
+//      the plugin's own capsule (Safari) shows title + artist/album
+//      subtitle from MPNowPlayingInfoCenter with marquee. The right
+//      (play/pause) button cannot be pushed out: it is 36pt fixed
+//      with required hugging priority, the text area is flexible and
+//      the marquee width is read from the current layout (no stale
+//      @State to be zeroed) — the fork's build 26/27 lesson, already
+//      satisfied by the UIKit Auto Layout here.
+//   5. Universal build (v5, unchanged design): NO version gate (only
+//      the bundle ID), playback addresses resolved at runtime from
+//      the running binary's own symbol table, accessibility fallback
+//      when they cannot be resolved, build-15 hard-coded addresses
+//      only when the build really is 15. Should work directly on
+//      Coda 0.1.6 / 0.1.7 as long as PlayerService symbol names, the
+//      tab-bar structure and the symbol table are unchanged.
+//
+//  STYLE SWITCHING (v5) — four ways, so the user can always get back:
+//   - "x插件" entry on the Settings page nav bar (left) → second-level
+//     settings page (pushed); fallback: floating "x插件" pill at the
+//     bottom of the Settings page.
+//   - Long-press the middle capsule (Safari style) → settings page.
 //   - Long-press the native tab bar (original / scrollCollapse style).
-//   - Settings page nav-bar "底栏样式" button (any style; fallback:
-//     a floating "底栏样式" pill at the bottom of the Settings page).
 //   - System Settings → Coda → 底栏样式 (Settings.bundle, must be
 //     added to the IPA at injection time).
 //
@@ -307,6 +358,52 @@ static BOOL CodaMainBinarySymtab(const struct nlist_64 **outSymbols,
     return YES;
 }
 
+/// Range of a named segment in the main executable image, in runtime
+/// addresses (vmaddr + slide .. vmaddr + vmsize + slide). v5.
+static BOOL CodaMainImageSegmentRange(const char *segName,
+                                      uintptr_t *outStart,
+                                      uintptr_t *outEnd) {
+    const struct mach_header_64 *header = (const struct mach_header_64 *)_dyld_get_image_header(0);
+    if (!header || header->magic != MH_MAGIC_64) return NO;
+    uintptr_t slide = (uintptr_t)_dyld_get_image_vmaddr_slide(0);
+    uintptr_t cursor = (uintptr_t)(header + 1);
+    for (uint32_t i = 0; i < header->ncmds; i++) {
+        struct load_command *lc = (struct load_command *)cursor;
+        if (lc->cmd == LC_SEGMENT_64) {
+            struct segment_command_64 *seg = (struct segment_command_64 *)lc;
+            if (strncmp(seg->segname, segName, sizeof(seg->segname)) == 0) {
+                *outStart = (uintptr_t)seg->vmaddr + slide;
+                *outEnd = (uintptr_t)(seg->vmaddr + seg->vmsize) + slide;
+                return YES;
+            }
+        }
+        cursor += lc->cmdsize;
+    }
+    return NO;
+}
+
+/// Is this runtime address inside the main executable's __TEXT
+/// segment (real machine code)? A resolved PlayerService method
+/// address MUST be here. If a symbol lookup returns an address in
+/// __DATA (or anywhere else), it matched the wrong symbol — calling
+/// it as a function would jump into data and crash. v5: this is the
+/// guard that makes the direct-address path safe.
+static BOOL CodaAddressIsInTextSegment(uintptr_t addr) {
+    uintptr_t start = 0, end = 0;
+    if (!CodaMainImageSegmentRange("__TEXT", &start, &end)) return NO;
+    return addr >= start && addr < end;
+}
+
+/// Is this runtime address inside a data segment (__DATA or
+/// __DATA_CONST)? A global-variable address (PlayerService.shared
+/// storage) must be here. If it is in __TEXT, it is not a variable.
+static BOOL CodaAddressIsInDataSegment(uintptr_t addr) {
+    uintptr_t start = 0, end = 0;
+    if (CodaMainImageSegmentRange("__DATA", &start, &end) && addr >= start && addr < end) return YES;
+    if (CodaMainImageSegmentRange("__DATA_CONST", &start, &end) && addr >= start && addr < end) return YES;
+    return NO;
+}
+
 static BOOL CodaStringEndsWith(const char *str, const char *suffix) {
     size_t strLen = strlen(str);
     size_t suffixLen = strlen(suffix);
@@ -358,7 +455,12 @@ static uintptr_t CodaLookupAdvanceToNextInMainBinary(void) {
         if (strstr(symName, kPlayerServiceNextContains) == NULL) continue;
         if (!CodaStringEndsWith(symName, kPlayerServiceNextSuffix)) continue;
         if (strstr(symName, "acfU") != NULL) continue; // closure, not the method
-        return (uintptr_t)nl->n_value + slide;
+        // v5: only a match in __TEXT is real code. A matching symbol
+        // in __DATA (descriptor, pointer table, ...) is not callable —
+        // skip it and keep searching instead of returning a crash.
+        uintptr_t addr = (uintptr_t)nl->n_value + slide;
+        if (!CodaAddressIsInTextSegment(addr)) continue;
+        return addr;
     }
     return 0;
 }
@@ -380,7 +482,16 @@ static BOOL CodaResolvePlayerAddresses(void) {
     uintptr_t toggle = CodaLookupSymbolInMainBinary(kPlayerServiceToggleSymbol);
     uintptr_t prev = CodaLookupSymbolInMainBinary(kPlayerServicePreviousSymbol);
     uintptr_t next = CodaLookupAdvanceToNextInMainBinary();
-    if (storage && toggle && prev && next) {
+    // v5: validate before trusting. The method addresses must be real
+    // code (__TEXT) and the storage address a real global (__DATA /
+    // __DATA_CONST). A lookup that returns an address outside those
+    // segments matched the wrong symbol — using it would crash, so the
+    // whole direct path is disabled and playback uses accessibility.
+    if (storage && toggle && prev && next &&
+        CodaAddressIsInDataSegment(storage) &&
+        CodaAddressIsInTextSegment(toggle) &&
+        CodaAddressIsInTextSegment(prev) &&
+        CodaAddressIsInTextSegment(next)) {
         gPlayerStorageAddr = storage;
         gPlayerToggleAddr = toggle;
         gPlayerPreviousAddr = prev;
@@ -395,12 +506,22 @@ static BOOL CodaResolvePlayerAddresses(void) {
         kPlayerPreviousVMAddr != 0 &&
         kPlayerAdvanceNextVMAddr != 0) {
         uintptr_t slide = (uintptr_t)_dyld_get_image_vmaddr_slide(0);
-        gPlayerStorageAddr = kPlayerServiceStorageVMAddr + slide;
-        gPlayerToggleAddr = kPlayerTogglePlayPauseVMAddr + slide;
-        gPlayerPreviousAddr = kPlayerPreviousVMAddr + slide;
-        gPlayerAdvanceNextAddr = kPlayerAdvanceNextVMAddr + slide;
-        gDirectPlaybackAvailable = YES;
-        return YES;
+        uintptr_t fbStorage = kPlayerServiceStorageVMAddr + slide;
+        uintptr_t fbToggle = kPlayerTogglePlayPauseVMAddr + slide;
+        uintptr_t fbPrev = kPlayerPreviousVMAddr + slide;
+        uintptr_t fbNext = kPlayerAdvanceNextVMAddr + slide;
+        // Same validation for the hard-coded fallback (defense in depth).
+        if (CodaAddressIsInDataSegment(fbStorage) &&
+            CodaAddressIsInTextSegment(fbToggle) &&
+            CodaAddressIsInTextSegment(fbPrev) &&
+            CodaAddressIsInTextSegment(fbNext)) {
+            gPlayerStorageAddr = fbStorage;
+            gPlayerToggleAddr = fbToggle;
+            gPlayerPreviousAddr = fbPrev;
+            gPlayerAdvanceNextAddr = fbNext;
+            gDirectPlaybackAvailable = YES;
+            return YES;
+        }
     }
     return NO;
 }
@@ -684,6 +805,143 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 + (instancetype)sharedManager;
 - (void)installIfNeeded;
 - (void)applyCurrentStyle;
+- (NSString *)readStyle;
+- (void)setStyle:(NSString *)style;
+
+@end
+
+#pragma mark - Plugin settings page ("x插件" second-level menu, v5)
+
+/// The plugin's own settings page, opened from the "x插件" entry in
+/// Coda's Settings page (pushed onto the Settings navigation stack)
+/// or from a long-press (presented modally in its own navigation
+/// controller). It mirrors the fork's Settings > 杂项 > 底栏样式
+/// section exactly: title "底栏样式", a segmented picker
+/// 原始版本 / 滚动收缩 / Safari 风格, and the caption
+/// "Safari 风格：竖屏底栏收成小胶囊，左推荐、右音乐库，中间上划进探索".
+/// Switching to Safari shows the same confirmation dialog as the
+/// fork: title "Safari 风格底栏", message "向上滑动播放胶囊进入探索页",
+/// buttons "确认开启" / "取消" (cancel keeps the previous style).
+/// Switching between 原始版本 and 滚动收缩 applies immediately.
+/// A dylib cannot insert a row into the app's SwiftUI settings list,
+/// so this is a separate UIKit page — the closest "inside Coda's
+/// Settings" entry point.
+@interface CodaPluginSettingsViewController : UITableViewController
+@property (nonatomic, strong) UISegmentedControl *styleSegmentedControl;
+@end
+
+@implementation CodaPluginSettingsViewController
+
+- (instancetype)init {
+    self = [super initWithStyle:UITableViewStyleGrouped];
+    if (!self) return nil;
+    self.title = @"底栏样式";
+    return self;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaStyleCell"];
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self refreshSegmentedControl];
+}
+
+- (void)refreshSegmentedControl {
+    CodaTweakManager *manager = [CodaTweakManager sharedManager];
+    NSString *current = [manager readStyle];
+    NSInteger index = 2; // Safari default
+    if ([current isEqualToString:kStyleOriginal]) index = 0;
+    else if ([current isEqualToString:kStyleScrollCollapse]) index = 1;
+    else index = 2;
+    if (self.styleSegmentedControl) {
+        self.styleSegmentedControl.selectedSegmentIndex = index;
+    }
+}
+
+/// Dismiss the page when it was presented modally (long-press path).
+- (void)dismissSettingsPage {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+#pragma mark - Table
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 1; }
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return 1; }
+
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    return @"底栏样式";
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    return @"Safari 风格：竖屏底栏收成小胶囊，左推荐、右音乐库，中间上划进探索";
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaStyleCell" forIndexPath:indexPath];
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    if (!self.styleSegmentedControl) {
+        UISegmentedControl *seg = [[UISegmentedControl alloc]
+            initWithItems:@[@"原始版本", @"滚动收缩", @"Safari 风格"]];
+        seg.translatesAutoresizingMaskIntoConstraints = NO;
+        [seg addTarget:self action:@selector(segmentedControlChanged:) forControlEvents:UIControlEventValueChanged];
+        self.styleSegmentedControl = seg;
+    }
+    UISegmentedControl *seg = self.styleSegmentedControl;
+    if (seg.superview != cell.contentView) {
+        [cell.contentView addSubview:seg];
+        [NSLayoutConstraint activateConstraints:@[
+            [seg.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16],
+            [seg.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16],
+            [seg.centerYAnchor constraintEqualToAnchor:cell.contentView.centerYAnchor],
+            [seg.heightAnchor constraintEqualToConstant:32],
+        ]];
+    }
+    [self refreshSegmentedControl];
+    return cell;
+}
+
+- (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    return 56;
+}
+
+#pragma mark - Style change
+
+- (void)segmentedControlChanged:(UISegmentedControl *)sender {
+    NSArray<NSString *> *styles = @[kStyleOriginal, kStyleScrollCollapse, kStyleSafari];
+    NSInteger index = sender.selectedSegmentIndex;
+    if (index < 0 || index >= (NSInteger)styles.count) return;
+    NSString *selected = styles[(NSUInteger)index];
+    CodaTweakManager *manager = [CodaTweakManager sharedManager];
+    NSString *current = [manager readStyle];
+    if ([selected isEqualToString:kStyleSafari] && ![current isEqualToString:kStyleSafari]) {
+        // Same confirmation as the fork: title "Safari 风格底栏",
+        // message "向上滑动播放胶囊进入探索页", 确认开启 / 取消.
+        // Cancel keeps the previous style (the segment reverts).
+        __weak typeof(self) weakSelf = self;
+        UIAlertController *alert =
+            [UIAlertController alertControllerWithTitle:@"Safari 风格底栏"
+                                                message:@"向上滑动播放胶囊进入探索页"
+                                         preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"确认开启"
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *action) {
+            [[CodaTweakManager sharedManager] setStyle:kStyleSafari];
+        }]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+                                                  style:UIAlertActionStyleCancel
+                                                handler:^(UIAlertAction *action) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            [strongSelf refreshSegmentedControl];
+        }]];
+        [self presentViewController:alert animated:YES completion:nil];
+    } else {
+        [manager setStyle:selected];
+    }
+}
 
 @end
 
@@ -821,7 +1079,7 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
     [gen prepare];
     [gen impactOccurred];
-    [self presentStylePickerFromView:press.view];
+    [self presentPluginSettingsModally];
 }
 
 - (NSString *)readStyle {
@@ -832,6 +1090,17 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         return style;
     }
     return kStyleSafari; // default
+}
+
+/// Write a new bar style and apply it immediately. Ignores unknown
+/// values so a corrupt default can never break the bar.
+- (void)setStyle:(NSString *)style {
+    if (![style isEqualToString:kStyleOriginal] &&
+        ![style isEqualToString:kStyleScrollCollapse] &&
+        ![style isEqualToString:kStyleSafari]) return;
+    [[NSUserDefaults standardUserDefaults] setObject:style forKey:kStyleDefaultsKey];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    [self applyCurrentStyle];
 }
 
 - (void)applyCurrentStyle {
@@ -1375,65 +1644,36 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
     [gen prepare];
     [gen impactOccurred];
-    [self presentStylePickerFromView:self.middleCapsule];
+    [self presentPluginSettingsModally];
 }
 
-/// The style picker itself: three styles, current one checked.
-/// Selection writes UserDefaults (settings.bottomBarStyle) and takes
-/// effect immediately. Shared by the long-press (capsule) and the
-/// Settings-page nav-bar entry button.
-- (UIAlertController *)stylePickerAlert {
-    NSString *current = [self readStyle];
-    UIAlertController *alert =
-        [UIAlertController alertControllerWithTitle:@"底栏样式"
-                                            message:nil
-                                     preferredStyle:UIAlertControllerStyleActionSheet];
-    NSArray<NSString *> *styles = @[kStyleOriginal, kStyleScrollCollapse, kStyleSafari];
-    NSArray<NSString *> *titles = @[@"原始版本", @"滚动收缩", @"Safari 风格"];
-    for (NSUInteger i = 0; i < styles.count; i++) {
-        NSString *style = styles[i];
-        NSString *title = titles[i];
-        if ([style isEqualToString:current]) title = [@"✓ " stringByAppendingString:title];
-        UIAlertAction *action =
-            [UIAlertAction actionWithTitle:title
-                                     style:UIAlertActionStyleDefault
-                                   handler:^(UIAlertAction *action) {
-                [[NSUserDefaults standardUserDefaults] setObject:style forKey:kStyleDefaultsKey];
-                [[NSUserDefaults standardUserDefaults] synchronize];
-                [self applyCurrentStyle];
-            }];
-        [alert addAction:action];
-    }
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
-                                              style:UIAlertActionStyleCancel
-                                            handler:nil]];
-    return alert;
+/// Open the plugin settings page (the "x插件" second-level menu) as
+/// a modal sheet in its own navigation controller. Used by the
+/// long-press paths (capsule and native tab bar), where there is no
+/// Settings navigation stack to push onto. The page has a Done button
+/// (see CodaPluginSettingsViewController).
+- (void)presentPluginSettingsModally {
+    CodaPluginSettingsViewController *vc = [[CodaPluginSettingsViewController alloc] init];
+    vc.navigationItem.leftBarButtonItem =
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                                                      target:vc
+                                                      action:@selector(dismissSettingsPage)];
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+    UIViewController *top = [self topViewController];
+    if (top) [top presentViewController:nav animated:YES completion:nil];
 }
 
-/// Present the picker anchored to the middle capsule (long-press path).
-- (void)presentStylePickerFromView:(UIView *)sourceView {
-    UIAlertController *alert = [self stylePickerAlert];
-    // iPad popover anchor (no-op on iPhone, avoids a crash on iPad).
-    UIPopoverPresentationController *pop = alert.popoverPresentationController;
-    if (pop && sourceView) {
-        pop.sourceView = sourceView;
-        pop.sourceRect = sourceView.bounds;
-        pop.permittedArrowDirections = UIPopoverArrowDirectionDown;
+/// Push the plugin settings page onto the Settings page's navigation
+/// stack (the "x插件" nav-bar button and floating-pill paths). Falls
+/// back to the modal presentation when no navigation controller is
+/// available.
+- (void)pushPluginSettingsFromSettingsVC:(UIViewController *)settingsVC {
+    CodaPluginSettingsViewController *vc = [[CodaPluginSettingsViewController alloc] init];
+    if (settingsVC.navigationController) {
+        [settingsVC.navigationController pushViewController:vc animated:YES];
+    } else {
+        [self presentPluginSettingsModally];
     }
-    UIViewController *vc = [self topViewController];
-    if (vc) [vc presentViewController:alert animated:YES completion:nil];
-}
-
-/// Present the picker anchored to the Settings-page nav-bar button.
-- (void)presentStylePickerFromBarButtonItem:(UIBarButtonItem *)item {
-    UIAlertController *alert = [self stylePickerAlert];
-    UIPopoverPresentationController *pop = alert.popoverPresentationController;
-    if (pop && item) {
-        pop.barButtonItem = item;
-        pop.permittedArrowDirections = UIPopoverArrowDirectionDown;
-    }
-    UIViewController *vc = [self topViewController];
-    if (vc) [vc presentViewController:alert animated:YES completion:nil];
 }
 
 /// Topmost view controller in the key window, for presenting the picker.
@@ -1492,8 +1732,8 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     return NO;
 }
 
-/// Poll (1s) for the Settings page and make sure it carries a "底栏样式"
-/// entry. A dylib cannot insert a row into the app's SwiftUI settings
+/// Poll (1s) for the Settings page and make sure it carries an
+/// "x插件" entry. A dylib cannot insert a row into the app's SwiftUI settings
 /// list, so the nav-bar button is the closest "inside Coda's Settings"
 /// entry point. The button is added to the left side (the right side
 /// already holds the sheet's "完成" button); existing items are never
@@ -1503,7 +1743,7 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 /// style — this is the main way back after switching to original.
 /// Fallback (v4): if the nav-bar button cannot be added or is not
 /// rendered in the nav bar after a 2s grace period, a floating
-/// "底栏样式" pill is shown at the bottom of the Settings page, so
+/// "x插件" pill is shown at the bottom of the Settings page, so
 /// the user always has a visible entry. It never fails silently.
 - (void)startSettingsEntryTimer {
     if (self.settingsEntryTimer) return;
@@ -1536,11 +1776,11 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     UINavigationItem *navItem = settingsVC.navigationItem;
     BOOL hasButton = NO;
     for (UIBarButtonItem *item in navItem.leftBarButtonItems) {
-        if ([item.title isEqualToString:@"底栏样式"]) { hasButton = YES; break; }
+        if ([item.title isEqualToString:@"x插件"]) { hasButton = YES; break; }
     }
     if (!hasButton) {
         UIBarButtonItem *entry =
-            [[UIBarButtonItem alloc] initWithTitle:@"底栏样式"
+            [[UIBarButtonItem alloc] initWithTitle:@"x插件"
                                              style:UIBarButtonItemStylePlain
                                             target:self
                                             action:@selector(settingsEntryButtonTapped:)];
@@ -1570,12 +1810,12 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     }
 }
 
-/// Is the nav-bar "底栏样式" button actually rendered? Search the
+/// Is the nav-bar "x插件" button actually rendered? Search the
 /// navigation bar's subviews for the title text.
 - (BOOL)navBarSettingsButtonIsRenderedForVC:(UIViewController *)vc {
     UINavigationBar *bar = vc.navigationController.navigationBar;
     if (!bar) return NO;
-    return [self viewHierarchyContainsText:@"底栏样式" inView:bar];
+    return [self viewHierarchyContainsText:@"x插件" inView:bar];
 }
 
 - (BOOL)viewHierarchyContainsText:(NSString *)text inView:(UIView *)view {
@@ -1596,9 +1836,9 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     return NO;
 }
 
-/// Floating "底栏样式" pill at the bottom of the Settings page.
+/// Floating "x插件" pill at the bottom of the Settings page.
 /// Shown only while the Settings page is open and the nav-bar button
-/// is not rendered. Tapping it opens the same style picker.
+/// is not rendered. Tapping it opens the plugin settings page.
 - (void)showFloatingSettingsEntry {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self showFloatingSettingsEntry]; });
@@ -1617,7 +1857,7 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         button.layer.shadowOpacity = 0.15;
         button.layer.shadowRadius = 8;
         button.layer.shadowOffset = CGSizeMake(0, 2);
-        [button setTitle:@"底栏样式" forState:UIControlStateNormal];
+        [button setTitle:@"x插件" forState:UIControlStateNormal];
         button.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
         [button setImage:[UIImage systemImageNamed:@"gearshape"] forState:UIControlStateNormal];
         button.tintColor = [UIColor labelColor];
@@ -1648,11 +1888,21 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 }
 
 - (void)floatingSettingsEntryTapped:(id)sender {
-    [self presentStylePickerFromView:self.floatingSettingsEntry];
+    UIViewController *settingsVC = [self findSettingsViewController];
+    if (settingsVC) {
+        [self pushPluginSettingsFromSettingsVC:settingsVC];
+    } else {
+        [self presentPluginSettingsModally];
+    }
 }
 
 - (void)settingsEntryButtonTapped:(UIBarButtonItem *)sender {
-    [self presentStylePickerFromBarButtonItem:sender];
+    UIViewController *settingsVC = [self findSettingsViewController];
+    if (settingsVC) {
+        [self pushPluginSettingsFromSettingsVC:settingsVC];
+    } else {
+        [self presentPluginSettingsModally];
+    }
 }
 
 #pragma mark - Gesture delegate
@@ -1808,17 +2058,22 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 
 /// action: 0 = toggle play/pause, 1 = previous, 2 = next.
 /// Main thread only (PlayerService is @MainActor).
-/// Direct-address calls use the runtime-resolved addresses (symbol
-/// lookup first, build-15 hard-coded fallback only on build 15);
-/// otherwise the accessibility fallback, so playback still works
-/// (best-effort) in builds where the addresses cannot be resolved.
+/// Playback control (v5 order): accessibility FIRST, direct-address
+/// SECOND, nothing THIRD. The v4 order tried the direct address
+/// first; if that address was wrong (a shape-matched symbol that
+/// turned out to be data), the call crashed before the safe fallback
+/// ever ran. Accessibility activates the real mini-player buttons —
+/// pure public API, no address — so it can never crash on a wrong
+/// address. The direct path only runs when its addresses have been
+/// validated (see CodaResolvePlayerAddresses) and the singleton is
+/// non-nil; if either fails, nothing is called.
 - (void)performPlayerAction:(NSInteger)action {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self performPlayerAction:action]; });
         return;
     }
-    BOOL done = NO;
-    if (CodaResolvePlayerAddresses()) {
+    BOOL done = [self activateAccessoryButtonForAction:action];
+    if (!done && CodaResolvePlayerAddresses()) {
         id svc = CodaPlayerServiceInstance();
         if (svc) {
             if (action == 0) {
@@ -1831,12 +2086,8 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
             done = YES;
         }
     }
-    if (!done) {
-        // Fallback: activate the matching mini-player button.
-        NSInteger buttonIndex = (action == 1) ? 0 : (action == 0) ? 1 : 2;
-        [self activateAccessoryButtonAtIndex:buttonIndex];
-    }
-    // Let Now Playing info catch up, then refresh the capsule display.
+    // If neither route worked, do nothing — never call an unverified
+    // address. Let Now Playing info catch up, then refresh the display.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ [self refreshNowPlaying]; });
 }
@@ -1846,7 +2097,8 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 /// setter, so the dylib cannot set it directly. Best-effort route:
 /// activate the original mini player's track element (the button that
 /// opens Now Playing), which is still in the hierarchy, moved
-/// off-screen by a transform. If it cannot be found, do nothing.
+/// off-screen by a transform. If it cannot be found, do nothing —
+/// v4's fallback of activating an arbitrary first element is gone.
 - (void)openNowPlaying {
     id target = [self findNowPlayingTrackElement];
     if (target && [target respondsToSelector:@selector(accessibilityActivate)]) {
@@ -1854,66 +2106,109 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     }
 }
 
-/// Find the original mini player's track-summary accessibility element:
-/// prefer an element whose hint is the fork's "打开正在播放", else a
-/// button whose label matches the current track title.
+/// Find the original mini player's track-summary accessibility element
+/// inside the accessory subtree ONLY (never the whole tab-bar view):
+/// prefer an element whose hint contains "打开正在播放" or "正在播放",
+/// else a button whose label matches the current track title.
+/// Returns nil when nothing matches — the caller then does nothing.
 - (id)findNowPlayingTrackElement {
-    UIView *root = self.accessoryView ?: self.tabBarController.view;
-    if (!root) return nil;
+    UIView *accessory = self.accessoryView;
+    if (!accessory) return nil;
     NSString *title = self.lastTrackTitle;
-    NSMutableArray<id> *candidates = [NSMutableArray array];
-    [self collectTrackElementsInView:root into:candidates];
-    for (id el in candidates) {
+    NSArray<id> *elements = [self accessoryElements];
+    for (id el in elements) {
         NSString *hint = nil;
         if ([el respondsToSelector:@selector(accessibilityHint)]) hint = [el accessibilityHint];
-        if (hint && [hint containsString:@"打开正在播放"]) return el;
+        if (hint && ([hint containsString:@"打开正在播放"] || [hint containsString:@"正在播放"])) return el;
     }
     if (title.length > 0) {
-        for (id el in candidates) {
+        for (id el in elements) {
             NSString *label = nil;
             if ([el respondsToSelector:@selector(accessibilityLabel)]) label = [el accessibilityLabel];
             if (label && [label containsString:title]) return el;
         }
     }
-    // Fallback: the widest button-like element in the accessory area.
-    return candidates.firstObject;
+    return nil;
 }
 
-- (void)collectTrackElementsInView:(UIView *)view into:(NSMutableArray *)out {
-    if (!view) return;
-    if (view.isAccessibilityElement &&
-        (view.accessibilityTraits & UIAccessibilityTraitButton)) {
-        if (![out containsObject:view]) [out addObject:view];
+#pragma mark - Accessibility fallback (bounded, accessory-only, v5)
+
+/// Maximum number of views/accessibility elements visited in one
+/// traversal of the mini-player accessory subtree. The SwiftUI
+/// hosting hierarchy can be deep and dense; the v4 unbounded
+/// recursive walk of the whole tab-bar view blew up because a
+/// subview is often ALSO exposed as an accessibility element, so
+/// the same subtrees were re-walked again and again (the old
+/// containsObject: check only de-duplicated the output array, it
+/// never stopped the re-traversal). The budget makes every
+/// traversal provably finite.
+static const NSUInteger kAccessibilityVisitBudget = 2000;
+
+/// Bounded depth-first collection of every distinct accessibility
+/// element in a subtree. Visits each view and each accessibility
+/// element at most once (visited set keyed by pointer), stops at
+/// the budget, and recurses into BOTH subviews and
+/// accessibilityElements (a SwiftUI hosting view exposes its
+/// children as accessibility elements, not as subviews).
+static void collectAccessibleElementsInView(UIView *view,
+                                            NSMutableArray<id> *out,
+                                            NSMutableSet<NSValue *> *visited,
+                                            NSUInteger *remaining) {
+    if (!view || *remaining == 0) return;
+    NSValue *viewKey = [NSValue valueWithNonretainedObject:view];
+    if ([visited containsObject:viewKey]) return;
+    [visited addObject:viewKey];
+    (*remaining)--;
+
+    if (view.isAccessibilityElement) {
+        [out addObject:view];
     }
     NSArray *elements = view.accessibilityElements;
     if (elements) {
-        for (id el in elements) {
-            if ([el isKindOfClass:[UIView class]]) {
-                [self collectTrackElementsInView:(UIView *)el into:out];
-            } else if ([el respondsToSelector:@selector(accessibilityTraits)] &&
-                       ([el accessibilityTraits] & UIAccessibilityTraitButton)) {
-                if (![out containsObject:el]) [out addObject:el];
+        for (id element in elements) {
+            if (*remaining == 0) return;
+            if (![element isKindOfClass:[NSObject class]]) continue;
+            NSValue *elemKey = [NSValue valueWithNonretainedObject:element];
+            if ([visited containsObject:elemKey]) continue;
+            [visited addObject:elemKey];
+            (*remaining)--;
+            [out addObject:element];
+            if ([element isKindOfClass:[UIView class]]) {
+                collectAccessibleElementsInView((UIView *)element, out, visited, remaining);
             }
         }
     }
-    for (UIView *sub in view.subviews) {
-        [self collectTrackElementsInView:sub into:out];
+    for (UIView *subview in view.subviews) {
+        if (*remaining == 0) return;
+        collectAccessibleElementsInView(subview, out, visited, remaining);
     }
 }
 
-#pragma mark - Accessibility fallback
+/// All distinct accessibility elements inside the mini-player
+/// accessory subtree, in traversal order. Returns an empty array
+/// when the accessory cannot be located. Never walks the whole
+/// tab-bar view.
+- (NSArray<id> *)accessoryElements {
+    UIView *accessory = self.accessoryView;
+    if (!accessory) return @[];
+    NSMutableArray<id> *found = [NSMutableArray array];
+    NSMutableSet<NSValue *> *visited = [NSMutableSet set];
+    NSUInteger remaining = kAccessibilityVisitBudget;
+    collectAccessibleElementsInView(accessory, found, visited, &remaining);
+    return [found copy];
+}
 
-/// Best-effort fallback: find the mini-player buttons as accessibility
-/// elements inside the accessory view (sorted left→right:
-/// previous / play-pause / next) and activate one. Never crashes: if the
-/// elements cannot be found, it simply does nothing.
-- (void)activateAccessoryButtonAtIndex:(NSInteger)index {
-    UIView *root = self.accessoryView ?: self.tabBarController.view;
-    if (!root) return;
+/// All accessibility buttons inside the accessory subtree, sorted
+/// left to right by screen position.
+- (NSArray<id> *)accessoryButtonsSorted {
+    NSArray<id> *elements = [self accessoryElements];
     NSMutableArray<id> *buttons = [NSMutableArray array];
-    [self collectAccessibilityButtonsInView:root into:buttons];
-    if (buttons.count == 0) return;
-    // Sort by horizontal centre.
+    for (id el in elements) {
+        if ([el respondsToSelector:@selector(accessibilityTraits)] &&
+            ([el accessibilityTraits] & UIAccessibilityTraitButton) != 0) {
+            [buttons addObject:el];
+        }
+    }
     [buttons sortUsingComparator:^NSComparisonResult(id a, id b) {
         CGRect fa = [self accessibilityFrameOf:a];
         CGRect fb = [self accessibilityFrameOf:b];
@@ -1923,34 +2218,44 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         if (ca > cb) return NSOrderedDescending;
         return NSOrderedSame;
     }];
-    if (index < 0 || index >= (NSInteger)buttons.count) return;
-    id target = buttons[(NSUInteger)index];
-    if ([target respondsToSelector:@selector(accessibilityActivate)]) {
-        [target accessibilityActivate];
-    }
+    return [buttons copy];
 }
 
-- (void)collectAccessibilityButtonsInView:(UIView *)view into:(NSMutableArray *)out {
-    if (!view) return;
-    if (view.isAccessibilityElement &&
-        (view.accessibilityTraits & UIAccessibilityTraitButton)) {
-        if (![out containsObject:view]) [out addObject:view];
-    }
-    // SwiftUI hosting views may expose elements via accessibilityElements.
-    NSArray *elements = view.accessibilityElements;
-    if (elements) {
-        for (id el in elements) {
-            if ([el isKindOfClass:[UIView class]]) {
-                [self collectAccessibilityButtonsInView:(UIView *)el into:out];
-            } else if ([el respondsToSelector:@selector(accessibilityTraits)] &&
-                       ([el accessibilityTraits] & UIAccessibilityTraitButton)) {
-                if (![out containsObject:el]) [out addObject:el];
+/// Activate the accessory button for a playback action (0 toggle,
+/// 1 previous, 2 next). Label matching is preferred; the positional
+/// mapping (prev / play / next) is used only when exactly 3 buttons
+/// are present. Returns YES if a button was activated, NO otherwise
+/// (the caller then tries the direct path, or does nothing).
+- (BOOL)activateAccessoryButtonForAction:(NSInteger)action {
+    NSArray<id> *buttons = [self accessoryButtonsSorted];
+    if (buttons.count == 0) return NO;
+    NSArray<NSString *> *keywords = nil;
+    if (action == 1) keywords = @[@"上一首", @"上一曲", @"Previous"];
+    else if (action == 2) keywords = @[@"下一首", @"下一曲", @"Next"];
+    else keywords = @[@"播放", @"暂停", @"Play", @"Pause"];
+    for (id button in buttons) {
+        NSString *label = nil;
+        if ([button respondsToSelector:@selector(accessibilityLabel)]) label = [button accessibilityLabel];
+        if (!label) continue;
+        for (NSString *keyword in keywords) {
+            if ([label containsString:keyword]) {
+                if ([button respondsToSelector:@selector(accessibilityActivate)]) {
+                    return [button accessibilityActivate];
+                }
+                return NO;
             }
         }
     }
-    for (UIView *sub in view.subviews) {
-        [self collectAccessibilityButtonsInView:sub into:out];
+    // No label matched: only trust the positional mapping when the
+    // accessory has exactly the three expected buttons.
+    if (buttons.count == 3) {
+        NSInteger index = (action == 1) ? 0 : (action == 0) ? 1 : 2;
+        id target = buttons[(NSUInteger)index];
+        if ([target respondsToSelector:@selector(accessibilityActivate)]) {
+            return [target accessibilityActivate];
+        }
     }
+    return NO;
 }
 
 - (CGRect)accessibilityFrameOf:(id)element {
