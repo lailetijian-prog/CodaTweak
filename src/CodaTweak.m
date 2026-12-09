@@ -464,6 +464,74 @@
 ///  no tab-bar-subtree descent. scrollCollapse, playback,
 ///  orientation split, dismissal transition and the beta3 entry
 ///  are untouched.
+///
+///  v17 fix (2026-12-09, user report on v16 — Safari bar STILL
+///  overlapping on cold start; one landscape rotation clears it,
+///  and OCCASIONALLY tapping play clears it too): v16's visible-
+///  overlap detection did not fire, because it is CIRCULAR.
+///  Diagnosis:
+///   * hasVisibleAccessoryInView uses viewLooksLikeAccessory —
+///     the EXACT same geometry (30–80pt tall, bottomGap ≤ 130,
+///     width ≥ 50%) + content (cover UIImageView ≥ 20pt or a
+///     UILabel with text, 300-node budget) matcher as the
+///     locator. If the locator cannot recognise the accessory,
+///     the detection cannot either — it returns NO, no re-apply
+///     is triggered, and the overlap stays. Even when it does
+///     fire, the re-apply hides via the same matcher
+///     (hideAccessory → locateAccessoryInView), so it can fail
+///     the same way. v9–v16 all depend on the matcher first
+///     recognising the accessory; when it does not, everything
+///     downstream is dead.
+///   * Why the matcher misses it on cold start (most likely,
+///     in order): the accessory can sit inside the UITabBar
+///     subtree, which the locator AND the detection both skip
+///     entirely (v9 rule); before the track loads it may have
+///     no cover image and an empty title, so the content check
+///     fails; its cold-start geometry may fall outside the
+///     30–80pt / bottomGap ≤ 130 rules; and the stale-twin cache
+///     makes hideAccessory re-use the wrong view. No device
+///     access, so the exact sub-cause cannot be proven — and
+///     v17 does not need it.
+///   * Tapping play only SOMETIMES clears it: play changes the
+///     playback state, SwiftUI re-renders the accessory, a new
+///     view is created and the old cached view detaches
+///     (window == nil), so the v15 guard fires on the next
+///     heartbeat and a fresh locate SOMETIMES recognises the
+///     new view (content is loaded by then). Race between the
+///     re-render and the 1s heartbeat tick — hence "偶尔".
+///   * Rotation ALWAYS clears it: restoreStockBar clears the
+///     cache unconditionally and the portrait re-apply does a
+///     fresh locate once the hierarchy is stable.
+///   * The 1s heartbeat timer itself IS running (confirmed in
+///     code: startSettingsEntryTimer calls maintainSafariBar
+///     every tick) — this is not a timer problem.
+///  Fix — stop asking the matcher to RECOGNISE the accessory.
+///  maintainSafariBar now also runs a BOTTOM-REGION FRAME
+///  SWEEP (hideBottomChromeViews): walk tabs.view and hide, by
+///  frame alone, every bottom-anchored (bottom edge within
+///  110pt of the container bottom), short (≤ 160pt tall),
+///  wide (≥ 50% of container width) view — the tab bar, the
+///  accessory, or a wrapper holding them — except the plugin's
+///  own barHost and anything inside a UIScrollView (page
+///  content lives there; list cells at the bottom of the screen
+///  must never be hidden). No geometry+content matching, no
+///  tab-bar-subtree skip (the tab bar itself IS bottom chrome
+///  and is hidden, which also hides anything nested inside
+///  it), no host-window search. Alpha 0 only — never translate
+///  (v12: leaks into scrollCollapse), never removeFromSuperview
+///  (v14: fights SwiftUI, always one step behind). Hidden views
+///  are tracked in hiddenBottomViews (strong refs, only views
+///  whose alpha actually changed); restoreHiddenBottomViews
+///  sets them all back to alpha 1 when leaving Safari
+///  (restoreStockBar AND removePluginBar — the funnel every
+///  leave-Safari path goes through — setting alpha 1 twice is
+///  idempotent). SwiftUI rebuilding the accessory is no longer
+///  a problem: the next heartbeat sweep hides the new view
+///  without needing to recognise it. The matcher-based
+///  hideAccessory / locateAccessoryInView are left untouched
+///  as the locate path for the tap-to-open reveal route and
+///  the accessibility playback controls (function), while the
+///  sweep owns the visuals (hiding).
 ///  v12 DISCARDED: collect-all + translate broke scrollCollapse
 ///  and did not fix beta3's entry; user said worse than v11.
 ///  v13 DISCARDED: host-window fallback hid the plugin's own
@@ -1173,6 +1241,12 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 // (3s cooldown so a persistent locate failure cannot re-apply
 // every heartbeat tick).
 @property (nonatomic, strong) NSDate *lastSafariOverlapReapplyTime;
+// v17: every bottom-chrome view the frame sweep hid (strong refs
+// so a SwiftUI rebuild cannot drop a hidden view from the list
+// before it is restored). Only views the sweep actually changed
+// (alpha was != 0) are tracked, so restore never resurrects a
+// view that was already invisible.
+@property (nonatomic, strong) NSMutableArray<UIView *> *hiddenBottomViews;
 @property (nonatomic, copy) NSString *currentStyle;
 @property (nonatomic, strong) NSTimer *nowPlayingTimer;
 @property (nonatomic, strong) NSTimer *installRetryTimer;
@@ -1605,6 +1679,10 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 /// references and stop the Now Playing timer. Used by
 /// restoreStockBar and by the heartbeat guard below.
 - (void)removePluginBar {
+    // v17: restore everything the bottom-region sweep hid (the
+    // funnel every leave-Safari path goes through; restoreStockBar
+    // calls this too, and setting alpha 1 twice is idempotent).
+    [self restoreHiddenBottomViews];
     // v11: drop the stored host<->window constraints with the host,
     // so a later rebuild never re-activates a set bound to the old
     // window.
@@ -1692,6 +1770,12 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
             [self applySafariStyle];
         }
     }
+    // v17: bottom-region frame sweep (see the v17 header note).
+    // The matcher above can miss the accessory; the sweep does
+    // not need to recognise it — it hides, by frame alone, every
+    // bottom-anchored short wide view under tabs.view. Runs last,
+    // so it catches whatever the matcher-based steps missed.
+    [self hideBottomChromeViews];
 }
 
 /// Leak guard (1s heartbeat + every page appearance): in any style
@@ -1726,6 +1810,8 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         self.accessoryView.alpha = 1.0;
         self.accessoryView = nil;
     }
+    // v17: restore everything the bottom-region sweep hid.
+    [self restoreHiddenBottomViews];
     // Remove our overlays (v10: the whole bar row, nothing left).
     // (The v8 scrollCollapse subtitle overlay is deleted entirely,
     // so there is no subtitle label to tear down here any more.)
@@ -1924,6 +2010,125 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     CGRect frameInWindow = [bar.superview convertRect:bar.frame toView:window];
     if (!CGRectIntersectsRect(frameInWindow, window.bounds)) return NO;
     return YES;
+}
+
+#pragma mark - Bottom-region frame sweep (v17)
+
+/// v17: hide the native bottom chrome by FRAME, not by
+/// recognition. The v9–v16 chain depends on the matcher
+/// (viewLooksLikeAccessory) first recognising the accessory;
+/// on cold start it can miss it (inside the skipped UITabBar
+/// subtree, no cover/title loaded yet so the content check
+/// fails, geometry outside the 30–80pt rules, or the stale
+/// twin), and then the v16 detection — same matcher — misses
+/// it too, so nothing ever re-hides it. This sweep does not
+/// recognise anything: in Safari portrait it walks tabs.view
+/// and hides, by frame alone, every bottom-anchored, short,
+/// wide view — the tab bar, the accessory, or a wrapper
+/// holding them. Only alpha 0 (never translate, never
+/// removeFromSuperview). Called at the end of maintainSafariBar
+/// (1s heartbeat + every page appearance), so a SwiftUI
+/// rebuild is hidden again within one tick without needing to
+/// be recognised. The matcher-based hideAccessory stays as
+/// the locate path for the tap-to-open reveal route and the
+/// accessibility playback controls; the sweep owns the visuals.
+- (void)hideBottomChromeViews {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self hideBottomChromeViews]; });
+        return;
+    }
+    UITabBarController *tabs = self.tabBarController;
+    UIView *container = tabs ? tabs.view : nil;
+    if (!container || container.bounds.size.height <= 0) return;
+    if (!self.hiddenBottomViews) self.hiddenBottomViews = [NSMutableArray array];
+    // 3000-node budget: a SwiftUI hierarchy is deep, and the
+    // walk must never stall the main thread. The top level is
+    // screened first (the worker hides matching children before
+    // recursing), so the tab bar / accessory host are caught
+    // even if the budget runs out inside the page content.
+    NSInteger remaining = 3000;
+    [self hideBottomChromeInView:container topContainer:container remaining:&remaining];
+}
+
+/// Recursive worker: at each level, first hide every matching
+/// direct child, then recurse into the children that did not
+/// match. Chrome is hidden with its whole subtree (no need to
+/// descend into it); page content lives inside UIScrollViews,
+/// which are never descended into and never hidden, so a list
+/// cell sitting at the bottom of the screen is never touched.
+- (void)hideBottomChromeInView:(UIView *)view topContainer:(UIView *)topContainer remaining:(NSInteger *)remaining {
+    if (!view || *remaining <= 0) return;
+    NSMutableArray<UIView *> *toDescend = nil;
+    for (UIView *sub in view.subviews) {
+        if (*remaining <= 0) break;
+        (*remaining)--;
+        // Never touch the plugin's own host (it lives in the
+        // host window, not tabs.view — guard by pointer anyway).
+        if (sub == self.barHost) continue;
+        // Never descend into scroll views: page content.
+        if ([sub isKindOfClass:[UIScrollView class]]) continue;
+        if ([self isBottomChrome:sub inContainer:topContainer]) {
+            // Only track views whose alpha actually changes, so
+            // restore never resurrects a view that was already
+            // invisible before the sweep saw it.
+            if (sub.alpha != 0) {
+                if (![self.hiddenBottomViews containsObject:sub]) {
+                    [self.hiddenBottomViews addObject:sub];
+                }
+                sub.alpha = 0;
+            }
+            continue; // hidden with its subtree — do not descend
+        }
+        if (!toDescend) toDescend = [NSMutableArray array];
+        [toDescend addObject:sub];
+    }
+    for (UIView *sub in toDescend) {
+        if (*remaining <= 0) return;
+        [self hideBottomChromeInView:sub topContainer:topContainer remaining:remaining];
+    }
+}
+
+/// Frame-only chrome test, in container coordinates
+/// (transform-independent, same helper as the locator): the
+/// view's bottom edge sits near the container bottom (within
+/// the tab bar + accessory zone, ~110pt), it is short enough
+/// to be a bar rather than a content panel (≤ 160pt), and wide
+/// enough to be chrome rather than a floating button (≥ 50% of
+/// the container width). No content check, no class check, no
+/// tab-bar-subtree skip — the tab bar itself IS bottom chrome
+/// and is hidden here, which also hides anything nested inside
+/// it (that is the point: the v9–v16 locator skipped the tab
+/// bar subtree entirely and could never reach an accessory
+/// nested there).
+- (BOOL)isBottomChrome:(UIView *)view inContainer:(UIView *)container {
+    if (!view || view == self.barHost) return NO;
+    if ([view isKindOfClass:[UIScrollView class]]) return NO;
+    CGRect frame = [self untransformedFrameOfView:view inContainer:container];
+    CGFloat containerHeight = container.bounds.size.height;
+    CGFloat bottomGap = containerHeight - CGRectGetMaxY(frame);
+    if (bottomGap < -1.0 || bottomGap > 110.0) return NO;
+    if (frame.size.height < 1.0 || frame.size.height > 160.0) return NO;
+    if (frame.size.width < container.bounds.size.width * 0.5) return NO;
+    return YES;
+}
+
+/// v17: restore every view the bottom-region sweep hid. Called
+/// from restoreStockBar AND from removePluginBar (the funnel
+/// every leave-Safari path goes through: style switch,
+/// landscape, leaked-bar teardown) — setting alpha 1 twice is
+/// idempotent, and the second call finds an empty list. Only
+/// alpha is restored: the sweep only ever changed alpha, and
+/// only views whose alpha actually changed are in the list.
+- (void)restoreHiddenBottomViews {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self restoreHiddenBottomViews]; });
+        return;
+    }
+    if (!self.hiddenBottomViews.count) return;
+    for (UIView *v in self.hiddenBottomViews) {
+        v.alpha = 1.0;
+    }
+    [self.hiddenBottomViews removeAllObjects];
 }
 
 #pragma mark - Bar row (three separate elements, beta2 design)

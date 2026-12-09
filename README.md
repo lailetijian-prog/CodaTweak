@@ -2,7 +2,7 @@
 
 目标：官方 Coda **0.1.6-beta1（build 15）**，bundle `wow.caicai.coda`，最低 iOS 16.0。不越狱：dylib 在打包时注入 IPA，安装时整个包重新签名（AltStore/SideStore）。
 
-## 状态（2026-12-09，v16 已重写，待 CI 编译）
+## 状态（2026-12-09，v17 已重写，待 CI 编译）
 
 - [x] 分析（`ANALYSIS.md`）——可行（带条件）。
 - [x] **地址验证（独立复核）**——所有 PlayerService 地址都用本地解析器从 Mach-O 符号表重新推导，并经反汇编确认。分析里有一处错误，已纠正（见下）。
@@ -35,7 +35,9 @@
 - [x] **v15 已重写**：从 v11 出发、只改两处——Safari 藏法**恢复 v9 的 alpha 0 留原位**，只补**一行补丁**（缓存的 accessory 一旦脱离窗口就重新定位）；beta3 设置入口沿用 v14 的修法（它是对的，见下节）。v12/v13/v14 的改动一律不带过来。
 - [x] **v15 dylib 已编译并交付（2026-12-09）**，但真机上报：开 Safari 样式冷启动底栏还是重叠，切一下横屏回来就没有了（和 v10 的症状一模一样，见“v16 的 1 项修复”）。
 - [x] **v16 已重写**：从 v15 出发、只修冷启动/心跳这条路——心跳检测到重叠还看得见时，清掉可能被污染的缓存、跑一次完整 Safari 重应用（见下节）。藏法本身还是 v9 的，beta3 入口还是 v15 的，一行没动。
-- [ ] CI 编译 v16 dylib（macos-15）。
+- [x] **v16 dylib 已编译并交付（2026-12-09）**，但真机上报：冷启动还是重叠，转横屏才能消除，偶尔点播放也能消除（见“v16 的冷启动重叠 + v17 的 1 项修复”）。
+- [x] **v17 已重写**：从 v16 出发、只修 Safari 底部重叠——不再依赖定位器认 accessory，改成底部区域按 frame 粗筛、全部藏掉（见下节）。beta3 入口、滚动收缩、播放控制、横竖屏分流、退出播放页过渡，一行没动。
+- [ ] CI 编译 v17 dylib（macos-15）。
 - [ ] 真机验证（清单见“安装（给用户）”一节）。
 - [ ] 注入由用户自己做（不代劳）。
 
@@ -499,6 +501,34 @@ v15：开 Safari 样式，冷启动（或刚开 Safari 样式）底栏还是重�
 **没动的东西**：藏法本身还是 v9 的 alpha 0 留原位、定位器还是 v9 的，不用 translate、不用 removeFromSuperview、不用 collect-all、不搜 host window、不进 tab 栏子树；`applySafariStyle`、`hideAccessory`、`showBarRow` 一个字没改；滚动收缩、播放控制、横竖屏分流、退出播放页过渡、beta3 入口，一行没动。完整重应用是幂等的：`showBarRow` 是单入口（已装好就只刷新）、`startNowPlayingTimer` 会先停掉旧定时器、`refreshNowPlaying` 只在换歌时才做动画。
 
 **自检**：括号平衡（`{`/`}`、`(`/`)`、`[`/`]` 各自相等）；v15→v16 的 diff 只有文件头 v16 说明、一个冷却时间属性、maintainSafariBar 里的检测 + 重应用、两个检测 helper 这几处，**零删除**；两个 helper 只搜 `tabs.view`，绝不会撞上插件自己的 barHost（v13 的教训）。
+
+## v16 的冷启动重叠 + v17 的 1 项修复（2026-12-09，用户试 v16 后反馈）
+
+### 用户反馈
+
+v16：开 Safari 样式，冷启动底栏还是重叠，**还是需要横屏才能消除下面的重叠，偶尔点播放也能消除底部重叠**。
+
+### 诊断：为什么 v16 的可见重叠检测没生效
+
+1 秒心跳定时器本身在跑（代码已确认：`startSettingsEntryTimer` 每 tick 都调 `maintainSafariBar`），问题不在定时器。问题在检测本身是**循环论证**：
+
+- `hasVisibleAccessoryInView` 用的是 `viewLooksLikeAccessory`——和定位器**同一套**几何（30–80pt 高、bottomGap ≤ 130、宽 ≥ 50%）+ 内容（封面 UIImageView ≥ 20pt 或有文字的 UILabel，300 节点预算）判定。定位器认不出来的 accessory，检测也认不出来——返回 NO，重应用永远不触发，重叠就一直留着。就算检测触发了，重应用也是走同一套判定（`hideAccessory` → `locateAccessoryInView`），一样可能藏不住。v9 到 v16 全都依赖定位器先认出 accessory 再藏它，定位器一认不出来就全盘皆输。
+- 定位器冷启动认不出来的可能原因（没有真机调试手段，无法逐一证实，v17 也不需要证实）：accessory 在冷启动时可能落在被跳过的 UITabBar 子树里；歌还没加载出来时它可能没有封面图、歌名是空的，内容校验直接失败；冷启动布局可能让它的高度/bottomGap 落在 30–80pt / ≤ 130 的规则之外；stale twin 缓存让 `hideAccessory` 一直复用错的那条。
+- **点播放偶尔能消除**：点播放改了播放状态，SwiftUI 重渲染 accessory，建出新视图、旧缓存脱离窗口（`.window` 变 nil），v15 的守卫在下一个心跳触发全新定位——新视图内容已加载出来，判定有时能认出来，就藏住了。是重渲染和 1 秒心跳之间的时序竞争，所以只是“偶尔”。
+- **转横屏总能消除**：`restoreStockBar` 无条件清缓存，竖屏重应用时层级已稳定，全新定位能认出来。
+
+### 修法：换思路，不再依赖定位器认 accessory
+
+v9 到 v16 的藏法都是“先认出哪一个是 accessory，再把它藏起来”。v17 改成：**Safari 档竖屏下，直接藏住底部区域内所有非插件视图**——不用认出来它是谁。
+
+- `maintainSafariBar` 末尾新增 `hideBottomChromeViews`（1 秒心跳 + 每页出现都跑）：扫 `tabs.view`，把底部贴边（底边距容器底部 ≤ 110pt）、矮（≤ 160pt）、宽（≥ 容器宽 50%）的视图全部设 alpha 0，记进强引用数组 `hiddenBottomViews`（只记 alpha 真被改掉的视图）。tab 栏、accessory、或包着它俩的 wrapper，全都符合这个 frame 条件，全都藏掉；插件自己的 `barHost` 不碰。
+- **不进滚动视图**：页面内容（列表、歌单）都在 UIScrollView 里，扫到滚动视图就跳过、不往里走，屏幕底部的列表 cell 永远不会被藏掉。递归只往非滚动的布局容器里走（accessory 可能嵌在 TabView 的布局 wrapper 里）。
+- **tab 栏子树不用跳过**：v9–v16 的定位器整棵跳过 UITabBar 子树，accessory 要是嵌在里面就永远找不到。扫法反过来——tab 栏本身就是底部 chrome，直接藏掉它，连带藏掉嵌在里面的所有东西。
+- 只用 alpha 0：不用 translate（v12 的教训：会漏进滚动收缩）、不用 removeFromSuperview（v14 的教训：跟 SwiftUI 拔河，永远慢一拍）。SwiftUI 重建出新的 accessory，下一个心跳扫到底部区域就再藏掉，不用认出来它是谁。
+- **恢复必须完整**：`restoreHiddenBottomViews` 把列表里所有视图的 alpha 设回 1，清掉列表；`restoreStockBar` 和 `removePluginBar`（所有离开 Safari 的路都经过它：切档、转横屏、漏网的胶囊行拆除）都调它，设两次 alpha 1 是幂等的。
+- **没动的东西**：`hideAccessory` / `locateAccessoryInView` 本身一行没动，留着当定位路——点胶囊进播放页的 reveal 路径和无障碍播放控制靠它找 accessory（功能），扫法只管视觉上的藏；v16 的可见重叠检测留着当兜底；beta3 入口、滚动收缩、播放控制、横竖屏分流、退出播放页过渡，一行没动。3000 节点预算，扫法不卡主线程。
+
+**自检**：括号平衡（`{`/`}` 391/391、`(`/`)` 1514/1514、`[`/`]` 675/675）；v16→v17 的 diff 只有文件头 v17 说明、`hiddenBottomViews` 属性、`maintainSafariBar` 末尾的扫法调用、`restoreStockBar` / `removePluginBar` 的恢复调用、四个新方法这几处，**零删除**；新代码里没有 `removeFromSuperview` / `collectAccessories` / `removedAccessory`；扫法只搜 `tabs.view`，不搜 host window，绝不会撞上插件自己的 barHost（v13 的教训）。
 
 ## v2 的底部灰带问题（已确认，v3 已修掉）
 
