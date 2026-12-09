@@ -715,6 +715,12 @@ v24 的全窗口双指手势、同时识别、v19 的底部区域扫法、冷启
 
 **自检**：括号平衡；v25→v1.25 的 diff 只有 `self.title` 改成 `@"CodaTweak v1.25"`、页脚说明加“，左右滑动切歌”、文件头和 README 的 v1.25 说明这几处；构建出的 dylib 二进制里能找到 `CodaTweak v1.25` 和 `左右滑动切歌` 两个字符串。
 
+## v1.26：只修滚动收缩（2026-12-10，在 v1.25 上重做）
+
+底子是 v1.25 原样（提交 `323e8e8`），只加滚动收缩这一处修复，别的什么都没动。第一版 v1.26（commit `e163ea8`）加了 iOS 16–25 老底栏路子，真机上切到滚动收缩整个底栏直接看不到了、切回原始版本也看不到，所以 revert 掉重做；这一版不含老系统路子（v1.25 本来就没有）。
+
+问题（v1.25，用户 2026-12-09 报）：切后台再回来后，滚动不收缩，点一次底下三个按钮才恢复。触发条件是切后台回来，不是冷启动。三个漏点：(1) 1 秒心跳定时器是 `scheduledTimer`（默认 run-loop 模式，拖动时不跑），改成 `timerWithTimeInterval` + `NSRunLoopCommonModes`；(2) `maintainScrollCollapse` 信任缓存的 tab 栏控制器，切后台回来 SwiftUI 重建根视图后引用就 stale 了，改成每次先 `refreshTabBarController`（从 key window 根重新找）；(3) 旧的读值再设信任了 getter（SwiftUI 管的 getter 会撒谎），改成无条件设 `.onScrollDown`。另外新增 `UIApplicationWillEnterForegroundNotification` 监听，切回前台时重设一次（getter 已是 2 时 toggle：先 `.never`、0.05 秒后再设回 `.onScrollDown`，因为同值重设是 no-op；0.4 秒后再 assert 一次）。不模拟点 tab。修法只设 `tabBarMinimizeBehavior`，不直接藏任何视图，所以不会再把整个底栏藏掉；切回原始版本 tab 栏照常恢复。设置页标题改成 `CodaTweak v1.26`。这一版只发 dylib，不建 GitHub Release。
+
 ## v2 的底部灰带问题（已确认，v3 已修掉）
 
 v2 注入官方 0.1.6-beta1 后，三个胶囊确实出来了，但底部多了一条**整宽的浅灰带**（约 120pt 高），胶囊压在它上面。分叉版 yinfu beta2 里没有这条灰带——胶囊是直接浮在内容上的。

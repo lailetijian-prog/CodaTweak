@@ -729,6 +729,33 @@
 //  "底栏样式"); the section header above the picker stays "底栏样式".
 //  The Safari caption gained "，左右滑动切歌". The plugin version
 //  is now called v1.25.
+//
+//  v1.26 — REDO ON v1.25 (scroll-collapse fix ONLY): the base is
+//  v1.25 as-is (commit 323e8e8); this version only adds the
+//  scroll-collapse fix below, nothing else. (The first v1.26,
+//  commit e163ea8, had added an iOS 16-25 legacy bottom-bar path;
+//  it hid the whole bottom bar on iOS 26, so it was reverted and
+//  this version was redone from v1.25. The legacy path is not in
+//  this build — v1.25 never had it.) The settings page title is
+//  "CodaTweak v1.26".
+//  SCROLL-COLLAPSE FIX (v1.26, user report 2026-12-09 on v1.25):
+//  after background -> foreground, scrolling stopped collapsing the
+//  tab bar until one tab button was tapped. Three leaks: (1) the 1s
+//  heartbeat timer was a scheduledTimer (default run-loop mode only,
+//  never fires while dragging); it is now timerWithTimeInterval +
+//  NSRunLoopCommonModes. (2) maintainScrollCollapse trusted the
+//  cached tabBarController, which goes stale when SwiftUI rebuilds
+//  the root on background return; it now refreshes the controller
+//  from the key window first. (3) maintainScrollCollapse read the
+//  getter and only set when != 2 — the SwiftUI-managed getter lies,
+//  so it now sets .onScrollDown unconditionally. Plus a
+//  UIApplicationWillEnterForegroundNotification hook that re-asserts
+//  .onScrollDown on foreground return (toggling .never ->
+//  .onScrollDown when the getter already reads 2, because re-setting
+//  the same value is a no-op — only a value change or a tab re-select
+//  re-wires the system behaviour). The fix only sets
+//  tabBarMinimizeBehavior; it hides no view directly, so it cannot
+//  hide the whole bar the way the first v1.26 did.
 //  Playback addresses are resolved at runtime, in this order:
 //   1. Look up the four PlayerService symbols in the running binary's
 //      own Mach-O symbol table (LC_SYMTAB; the binary is not stripped,
@@ -1443,6 +1470,10 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 
 + (instancetype)sharedManager;
 - (void)installIfNeeded;
+// v1.26: re-find the tab bar controller (stale-cache guard) and
+// re-assert .onScrollDown on foreground return (scroll-collapse fix).
+- (void)refreshTabBarController;
+- (void)reassertScrollCollapseAfterForeground;
 - (void)applyCurrentStyle;
 - (NSString *)readStyle;
 - (void)setStyle:(NSString *)style;
@@ -1454,8 +1485,8 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 /// The plugin's own settings page, opened from the "x插件" entry in
 /// Coda's Settings page (pushed onto the Settings navigation stack).
 /// It mirrors the fork's Settings > 杂项 > 底栏样式
-/// section exactly: title "CodaTweak v1.25" (v1.25: renamed from
-/// "底栏样式" so the plugin version is visible), a segmented picker
+/// section exactly: title "CodaTweak v1.26" (v1.26: same title as
+/// v1.25, version bumped after the v1.26 redo), a segmented picker
 /// 原始版本 / 滚动收缩 / Safari 风格, and the caption
 /// "Safari 风格：竖屏底栏收成小胶囊，左推荐、右音乐库，中间上划进探索，左右滑动切歌".
 /// The section header above the picker stays "底栏样式" — only the
@@ -1476,7 +1507,7 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v1.25";
+    self.title = @"CodaTweak v1.26";
     return self;
 }
 
@@ -1772,30 +1803,110 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     }
 }
 
-#pragma mark - scrollCollapse maintenance (v8)
+#pragma mark - scrollCollapse maintenance (v8, v1.26)
+
+/// Re-find the tab bar controller from the key window's root (v1.26).
+/// The cached self.tabBarController goes stale when SwiftUI rebuilds
+/// the root view hierarchy — e.g. on background -> foreground — and
+/// the old pointer then points at a detached controller, so every
+/// later maintain call writes the minimize behaviour to a dead
+/// instance. Only a controller that is actually in a window replaces
+/// the cache; if nothing is found the cache is left alone (the retry
+/// timer / next activation will find it again).
+- (void)refreshTabBarController {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self refreshTabBarController]; });
+        return;
+    }
+    UIWindow *key = [self keyWindow];
+    if (!key.rootViewController) return;
+    UITabBarController *tabs = [[self class] tabBarControllerIn:key.rootViewController];
+    if (tabs) self.tabBarController = tabs;
+}
 
 /// Keep .onScrollDown in force while the style is scrollCollapse
 /// (v8 — the "works only once" fix). The app's own SwiftUI
 /// re-render can reset the tab bar controller's minimize behaviour
 /// after the style was applied, so setting it once is not enough:
 /// the 1s heartbeat and every page appearance re-run this check.
-/// Read-then-set: the runtime getter is consulted first, so an
-/// already-correct value is never re-set. Other styles are left
-/// alone here — applyCurrentStyle sets .never when switching to
-/// them, and nothing re-applies .onScrollDown behind its back.
+/// v1.26: set UNCONDITIONALLY — the old read-then-set consulted the
+/// runtime getter first so an already-correct value was never re-set,
+/// but the SwiftUI-managed getter can report 2 while the behaviour is
+/// not actually in force, and then the fix was skipped forever.
+/// Re-setting the same value is a visual no-op. The controller is
+/// refreshed first (v1.26, stale-cache guard, see above). Other
+/// styles are left alone here — applyCurrentStyle sets .never when
+/// switching to them, and nothing re-applies .onScrollDown behind
+/// its back. This method only sets tabBarMinimizeBehavior; it hides
+/// no view directly.
 - (void)maintainScrollCollapse {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{ [self maintainScrollCollapse]; });
         return;
     }
-    if (!self.enabled || !self.tabBarController) return;
+    if (!self.enabled) return;
+    // v1.26: refresh first — the cached controller goes stale on
+    // background return (see refreshTabBarController).
+    [self refreshTabBarController];
+    if (!self.tabBarController) return;
     if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
     // v10: portrait only — never re-assert .onScrollDown in landscape.
     if (![self isPortraitInterface]) return;
+    // v1.26: unconditional set (never trust the getter — see above).
+    CodaSetTabBarMinimizeBehavior(self.tabBarController, 2); // OnScrollDown
+}
+
+/// Re-assert .onScrollDown when the app comes back from the background
+/// (v1.26 — the "scroll doesn't collapse after background ->
+/// foreground until a tab is tapped" fix). iOS 26 wires .onScrollDown
+/// to the current tab's scroll view only when the behaviour VALUE
+/// changes or the tab is re-selected; background return unwires it,
+/// and afterwards re-setting the same value (2 -> 2) is a no-op, so
+/// the old read-then-set maintain never fixed it — only a tab tap
+/// (re-select) re-wired it. This method forces a real value change
+/// instead: when the getter already reads 2, it toggles to .never
+/// first and sets .onScrollDown back 0.05s later (two changes landing
+/// in different run-loop turns, so they cannot be coalesced), then
+/// asserts once more 0.4s later (SwiftUI's post-activation re-render
+/// can reset it again). When the getter does not read 2, setting 2
+/// directly is already a change. Runs only in scrollCollapse style,
+/// portrait, with a live tab bar controller. Never simulates a tab
+/// tap — no button is pressed, no tab is switched.
+- (void)reassertScrollCollapseAfterForeground {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self reassertScrollCollapseAfterForeground]; });
+        return;
+    }
+    if (!self.enabled) return;
+    [self refreshTabBarController];
+    if (!self.tabBarController) return;
+    if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
+    if (![self isPortraitInterface]) return;
     NSInteger current = CodaGetTabBarMinimizeBehavior(self.tabBarController);
-    if (current != 2) {
+    __weak typeof(self) weakSelf = self;
+    if (current == 2) {
+        // Force a value change: .never now, .onScrollDown 0.05s later.
+        CodaSetTabBarMinimizeBehavior(self.tabBarController, 1); // Never
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf || !strongSelf.enabled) return;
+            [strongSelf refreshTabBarController];
+            if (!strongSelf.tabBarController) return;
+            if (![[strongSelf readStyle] isEqualToString:kStyleScrollCollapse]) return;
+            if (![strongSelf isPortraitInterface]) return;
+            CodaSetTabBarMinimizeBehavior(strongSelf.tabBarController, 2); // OnScrollDown
+        });
+    } else {
+        // Setting 2 is itself a change — no toggle needed.
         CodaSetTabBarMinimizeBehavior(self.tabBarController, 2); // OnScrollDown
     }
+    // Assert once more 0.4s later: SwiftUI's post-activation re-render
+    // can reset the behaviour again after the foreground return.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf maintainScrollCollapse];
+    });
 }
 
 #pragma mark - Orientation (v10: portrait only)
@@ -2898,11 +3009,16 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 - (void)startSettingsEntryTimer {
     if (self.settingsEntryTimer) return;
     __weak typeof(self) weakSelf = self;
-    self.settingsEntryTimer = [NSTimer scheduledTimerWithTimeInterval:1.0
-                                                              repeats:YES
-                                                                block:^(NSTimer *timer) {
+    // v1.26: timerWithTimeInterval + NSRunLoopCommonModes instead of
+    // scheduledTimer (default mode only). A scheduledTimer never fires
+    // while the user is dragging (UITrackingRunLoopMode), so the
+    // heartbeat — including maintainScrollCollapse — was dead exactly
+    // when it was needed most. CommonModes fires in both modes.
+    NSTimer *timer = [NSTimer timerWithTimeInterval:1.0
+                                             repeats:YES
+                                               block:^(NSTimer *t) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf) { [timer invalidate]; return; }
+        if (!strongSelf) { [t invalidate]; return; }
         [strongSelf refreshSettingsEntryButton];
         // v23: keep the two-finger long-press entry attached to
         // the current key window (recovers a window change).
@@ -2917,6 +3033,8 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         [strongSelf maintainSafariBar];
         [strongSelf removeLeakedPluginBarIfNeeded];
     }];
+    [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
+    self.settingsEntryTimer = timer;
 }
 
 /// v15 nav-bar fallback (see refreshSettingsEntryButton): the
@@ -4351,6 +4469,13 @@ __attribute__((constructor)) static void CodaTweakInit(void) {
         [center addObserver:manager
                    selector:@selector(installIfNeeded)
                        name:UIApplicationDidBecomeActiveNotification
+                     object:nil];
+        // v1.26: scroll-collapse foreground re-assert — background
+        // return unwires .onScrollDown, and the heartbeat alone cannot
+        // re-wire it (re-setting the same value is a no-op).
+        [center addObserver:manager
+                   selector:@selector(reassertScrollCollapseAfterForeground)
+                       name:UIApplicationWillEnterForegroundNotification
                      object:nil];
         [center addObserver:manager
                    selector:@selector(installIfNeeded)
