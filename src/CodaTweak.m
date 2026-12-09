@@ -201,6 +201,53 @@
 //      is still unknown (no beta3 binary here), so these are
 //      best-effort robustness measures, not a verified match.
 //
+//  v8 fixes (2026-12-09, user report on v7 — two issues):
+//   1. scrollCollapse works only ONCE. Root cause: the plugin
+//      sets tabBarMinimizeBehavior = .onScrollDown exactly once
+//      (when the style is applied), and the app's own SwiftUI
+//      re-render later resets it (the stock TabView's own
+//      minimize behaviour), so after the first collapse it
+//      never collapses again. v8 MAINTAINS the setting: a 1s
+//      heartbeat (the Settings-entry poll) and every page
+//      appearance re-check it and re-apply .onScrollDown while
+//      the style is scrollCollapse (read-then-set: the runtime
+//      getter is consulted first, so an already-correct value
+//      is not re-set). Other styles keep .never.
+//      Also new in v8: the scrollCollapse mini player gets the
+//      "歌手 · 专辑" subtitle the fork has (build 24). The
+//      official app's own accessory does not render a subtitle,
+//      and the plugin cannot change what the SwiftUI accessory
+//      shows — so the plugin overlays its own small marquee
+//      label (11pt, secondary colour, "歌手 · 专辑" from
+//      MPNowPlayingInfoCenter, marquee when too long) directly
+//      under the accessory's title, anchored to the real title
+//      label when it can be found. It is a subview of the
+//      accessory (so it moves with it when the tab bar
+//      minimizes), userInteractionEnabled = NO (never blocks a
+//      tap), refreshed by the same 1s heartbeat, removed when
+//      leaving scrollCollapse.
+//   2. Safari tap STILL does not open Now Playing (third
+//      attempt). v7's manual frame walk runs against an
+//      accessory that ensureAccessoryView may never have
+//      located at all — and even when located, the track area
+//      may be Text + onTapGesture with no UIControl to press.
+//      v8 adds a route that does not depend on the accessory
+//      having been found earlier: REVEAL AND TRIGGER. On tap,
+//      the plugin briefly restores the native UI in place —
+//      unhides the tab bar, sets the accessory alpha back to 1,
+//      hides its own capsule — forces layout, then locates the
+//      accessory FRESH and hit-tests it with UIKit's real
+//      hitTest (which works now that alpha is 1 and the capsule
+//      is out of the way), presses the UIControl / fires the
+//      tap gesture / activates the widest button, and restores
+//      everything synchronously in the same run-loop turn (no
+//      redraw in between, so the tab bar never visibly
+//      flashes). The v7 routes remain as fallbacks. The
+//      accessory locator is widened too (two passes: first
+//      skipping hidden views, then including them; height
+//      30–80pt), because the accessory — or an ancestor — can
+//      be hidden while the tab bar is hidden.
+//
 //  STYLE SWITCHING (v7) — three ways, so the user can always get back:
 //   - "x插件" entry on the Settings page nav bar (left) → second-level
 //     settings page (pushed). This is the ONLY floating-free entry.
@@ -654,6 +701,7 @@ static void CodaPlayerCallBool(uintptr_t runtimeAddr, id svc, BOOL arg) {
 typedef void (*SetTabBarHiddenFn)(id, SEL, BOOL, BOOL);
 typedef BOOL (*IsTabBarHiddenFn)(id, SEL);
 typedef void (*SetTabBarMinimizeBehaviorFn)(id, SEL, NSInteger);
+typedef NSInteger (*GetTabBarMinimizeBehaviorFn)(id, SEL);
 
 /// Hide or show the native tab bar via the iOS 26 API, if present.
 /// No-op on iOS < 26 (selector absent).
@@ -679,6 +727,17 @@ static void CodaSetTabBarMinimizeBehavior(UITabBarController *tabs, NSInteger be
     if (sel && [tabs respondsToSelector:sel]) {
         ((SetTabBarMinimizeBehaviorFn)objc_msgSend)(tabs, sel, behavior);
     }
+}
+
+/// Read the current minimize behaviour (v8 — the maintain step
+/// reads first so an already-correct value is never re-set).
+/// Returns -1 when the getter does not exist (iOS < 26).
+static NSInteger CodaGetTabBarMinimizeBehavior(UITabBarController *tabs) {
+    SEL sel = NSSelectorFromString(@"tabBarMinimizeBehavior");
+    if (sel && [tabs respondsToSelector:sel]) {
+        return ((GetTabBarMinimizeBehaviorFn)objc_msgSend)(tabs, sel);
+    }
+    return -1;
 }
 
 static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
@@ -904,6 +963,7 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 @property (nonatomic, weak) CodaMarqueeLabel *titleMarquee;
 @property (nonatomic, weak) CodaMarqueeLabel *subtitleMarquee;
 @property (nonatomic, weak) UIButton *playPauseButton;
+@property (nonatomic, weak) CodaMarqueeLabel *scrollSubtitleLabel; // v8: "歌手 · 专辑" overlay in scrollCollapse
 @property (nonatomic, copy) NSString *lastTrackTitle;
 @property (nonatomic, assign) BOOL swipeUpHapticFired;
 @property (nonatomic, assign) BOOL slideNext; // pending slide direction: YES = next
@@ -1225,6 +1285,7 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         // style; the tab bar is hidden here anyway, so minimizing
         // must be off.
         CodaSetTabBarMinimizeBehavior(self.tabBarController, 1); // Never
+        [self removeScrollCollapseSubtitle];
         [self applySafariStyle];
     } else if ([style isEqualToString:kStyleScrollCollapse]) {
         // Stock bar (tab bar + accessory visible), then the SYSTEM
@@ -1235,11 +1296,168 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         // with the system's own minimize animation.
         [self restoreStockBar];
         CodaSetTabBarMinimizeBehavior(self.tabBarController, 2); // OnScrollDown
+        // v8: the official accessory has no artist/album line, so
+        // the plugin overlays its own subtitle (and the 1s
+        // heartbeat keeps it alive afterwards).
+        [self refreshScrollCollapseSubtitle];
     } else {
         // original: stock bar, tab bar always visible.
         [self restoreStockBar];
         CodaSetTabBarMinimizeBehavior(self.tabBarController, 1); // Never
+        [self removeScrollCollapseSubtitle];
     }
+}
+
+#pragma mark - scrollCollapse maintenance (v8)
+
+/// Keep .onScrollDown in force while the style is scrollCollapse
+/// (v8 — the "works only once" fix). The app's own SwiftUI
+/// re-render can reset the tab bar controller's minimize behaviour
+/// after the style was applied, so setting it once is not enough:
+/// the 1s heartbeat and every page appearance re-run this check.
+/// Read-then-set: the runtime getter is consulted first, so an
+/// already-correct value is never re-set. Other styles are left
+/// alone here — applyCurrentStyle sets .never when switching to
+/// them, and nothing re-applies .onScrollDown behind its back.
+- (void)maintainScrollCollapse {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self maintainScrollCollapse]; });
+        return;
+    }
+    if (!self.enabled || !self.tabBarController) return;
+    if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
+    NSInteger current = CodaGetTabBarMinimizeBehavior(self.tabBarController);
+    if (current != 2) {
+        CodaSetTabBarMinimizeBehavior(self.tabBarController, 2); // OnScrollDown
+    }
+}
+
+/// Remove the scrollCollapse subtitle overlay (leaving the style,
+/// or tearing the bar down). Safe to call when there is none.
+- (void)removeScrollCollapseSubtitle {
+    [self.scrollSubtitleLabel removeFromSuperview];
+    self.scrollSubtitleLabel = nil;
+}
+
+/// The "歌手 · 专辑" line for scrollCollapse (v8 — the fork's
+/// build 24 subtitle, which the official app's own accessory does
+/// not render). The plugin cannot change what the SwiftUI
+/// accessory shows, so it overlays its own small marquee label
+/// (11pt, secondary colour — the same as the fork's .caption /
+/// .secondary subtitle and the plugin's own Safari subtitle).
+/// The label is a subview of the accessory itself, so it moves
+/// with it when the tab bar minimizes; userInteractionEnabled =
+/// NO, so it never blocks a tap on the accessory. Anchored
+/// directly under the accessory's real title label when one can
+/// be found (same x and width, 1pt below it); otherwise a
+/// geometric fallback (after the cover, clear of the play/pause
+/// button). Refreshed by the 1s heartbeat, so a SwiftUI re-render
+/// that drops the label gets it back within a second, and a
+/// track change updates the text. Does nothing (and removes the
+/// label) when the style is not scrollCollapse.
+- (void)refreshScrollCollapseSubtitle {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self refreshScrollCollapseSubtitle]; });
+        return;
+    }
+    if (!self.enabled || !self.tabBarController) return;
+    if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) {
+        [self removeScrollCollapseSubtitle];
+        return;
+    }
+    UIView *accessory = [self ensureAccessoryView];
+    if (!accessory || !accessory.window) {
+        [self removeScrollCollapseSubtitle];
+        return;
+    }
+    NSDictionary *info = [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo;
+    NSString *artist = info[MPMediaItemPropertyArtist];
+    NSString *album = info[MPMediaItemPropertyAlbumTitle];
+    NSString *subtitle = [self subtitleForArtist:artist album:album];
+
+    CodaMarqueeLabel *label = self.scrollSubtitleLabel;
+    if (!label || label.superview != accessory) {
+        [label removeFromSuperview];
+        label = [[CodaMarqueeLabel alloc]
+            initWithFont:[UIFont systemFontOfSize:11 weight:UIFontWeightRegular]
+               textColor:[UIColor secondaryLabelColor]];
+        label.userInteractionEnabled = NO;
+        label.translatesAutoresizingMaskIntoConstraints = NO;
+        [accessory addSubview:label];
+        self.scrollSubtitleLabel = label;
+    }
+    label.text = subtitle;
+
+    // Anchor: the accessory's title label, when identifiable.
+    NSString *title = info[MPMediaItemPropertyTitle];
+    UILabel *titleLabel = [self titleLabelInView:accessory matchingTitle:title];
+    CGFloat accW = accessory.bounds.size.width;
+    CGFloat accH = accessory.bounds.size.height;
+    CGRect frame = CGRectZero;
+    if (titleLabel) {
+        CGRect tf = titleLabel.frame;
+        // titleLabel.frame is in its own superview's coordinates;
+        // convert it into the accessory's coordinate space.
+        tf = [titleLabel.superview convertRect:tf toView:accessory];
+        CGFloat y = CGRectGetMaxY(tf) + 1.0;
+        // Keep the subtitle inside the accessory (the inline
+        // accessory is short; never let the label hang off the
+        // bottom edge where it would be clipped).
+        if (y + 13.0 > accH - 2.0) y = MAX(0, accH - 15.0);
+        frame = CGRectMake(CGRectGetMinX(tf), y, CGRectGetWidth(tf), 13.0);
+    } else {
+        // Geometric fallback: cover on the left, play/pause on the
+        // right — the title column sits between them.
+        CGFloat coverRight = [self coverRightEdgeInView:accessory accessory:accessory];
+        CGFloat x = coverRight + 8.0;
+        CGFloat rightReserve = 48.0; // play/pause + padding
+        CGFloat w = accW - x - rightReserve;
+        if (w < 40.0) w = MAX(0, accW - x - 8.0);
+        CGFloat y = accH / 2.0 + 2.0;
+        if (y + 13.0 > accH - 2.0) y = MAX(0, accH - 15.0);
+        frame = CGRectMake(x, y, w, 13.0);
+    }
+    label.frame = frame;
+    label.availableWidth = CGRectGetWidth(frame);
+}
+
+/// The accessory's title label: a UILabel whose text is the
+/// current track title (preferred), else the leftmost multi-char
+/// label in the accessory's text column. Returns nil when nothing
+/// looks like a title.
+- (UILabel *)titleLabelInView:(UIView *)view matchingTitle:(NSString *)title {
+    UILabel *fallback = nil;
+    for (UIView *sub in view.subviews) {
+        if ([sub isKindOfClass:[UILabel class]]) {
+            UILabel *label = (UILabel *)sub;
+            if (title.length > 0 && [label.text isEqualToString:title]) return label;
+            if (!fallback && label.text.length > 1 && label.frame.size.width > 40.0) {
+                fallback = label;
+            }
+        }
+        UILabel *deeper = [self titleLabelInView:sub matchingTitle:title];
+        if (deeper) return deeper;
+    }
+    return fallback;
+}
+
+/// Right edge of the accessory's cover artwork (leftmost image
+/// view), in the accessory's own coordinate space, or a default
+/// cover inset when no image view is found.
+- (CGFloat)coverRightEdgeInView:(UIView *)view accessory:(UIView *)accessory {
+    CGFloat best = 44.0; // default: 8pt padding + 36pt cover
+    for (UIView *sub in view.subviews) {
+        if ([sub isKindOfClass:[UIImageView class]] && sub.frame.size.width >= 20.0) {
+            CGRect inAccessory = [sub.superview convertRect:sub.frame toView:accessory];
+            CGFloat right = CGRectGetMaxX(inAccessory);
+            if (right > 0 && right < accessory.bounds.size.width * 0.5) {
+                best = MAX(best, right);
+            }
+        }
+        CGFloat deeper = [self coverRightEdgeInView:sub accessory:accessory];
+        if (deeper > best) best = deeper;
+    }
+    return best;
 }
 
 #pragma mark - Stock bar restore (original / scrollCollapse)
@@ -1262,6 +1480,9 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     self.barHost = nil;
     self.barRow = nil;
     [self stopNowPlayingTimer];
+    // v8: the scrollCollapse subtitle overlay is torn down here;
+    // applyCurrentStyle re-creates it right after for scrollCollapse.
+    [self removeScrollCollapseSubtitle];
 }
 
 #pragma mark - Safari style
@@ -1327,16 +1548,23 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 /// inside the tab bar itself). Geometry is checked against the
 /// untransformed frame in container coordinates, so an accessory
 /// that was already moved off-screen is still recognised.
+/// v8: two passes — first skipping hidden views (the normal case),
+/// then including them. The accessory — or an ancestor — can be
+/// hidden while the tab bar is hidden, and a hidden accessory is
+/// still the accessory: the reveal route unhides it before
+/// hit-testing.
 - (UIView *)locateAccessoryInView:(UIView *)container {
     if (!container || container.bounds.size.height <= 0) return nil;
-    return [self locateAccessoryFromView:container topContainer:container];
+    UIView *found = [self locateAccessoryFromView:container topContainer:container includeHidden:NO];
+    if (found) return found;
+    return [self locateAccessoryFromView:container topContainer:container includeHidden:YES];
 }
 
-- (UIView *)locateAccessoryFromView:(UIView *)view topContainer:(UIView *)topContainer {
+- (UIView *)locateAccessoryFromView:(UIView *)view topContainer:(UIView *)topContainer includeHidden:(BOOL)includeHidden {
     for (UIView *sub in view.subviews) {
-        if (sub.hidden) continue;
+        if (!includeHidden && sub.hidden) continue;
         if ([self viewLooksLikeAccessory:sub inContainer:topContainer]) return sub;
-        UIView *deeper = [self locateAccessoryFromView:sub topContainer:topContainer];
+        UIView *deeper = [self locateAccessoryFromView:sub topContainer:topContainer includeHidden:includeHidden];
         if (deeper) return deeper;
     }
     return nil;
@@ -1366,8 +1594,9 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     // (within the tab bar + accessory zone, ~130pt).
     CGFloat bottomGap = containerHeight - CGRectGetMaxY(frame);
     if (bottomGap < -1.0 || bottomGap > 130.0) return NO;
-    // Mini-player height is roughly 40–70pt.
-    if (frame.size.height < 40.0 || frame.size.height > 70.0) return NO;
+    // Mini-player height is roughly 40–70pt (v8: widened to 30–80
+    // so a minimized or differently-sized accessory is still found).
+    if (frame.size.height < 30.0 || frame.size.height > 80.0) return NO;
     if (frame.size.width < container.bounds.size.width * 0.5) return NO;
     // Prefer SwiftUI hosting views, but accept any view matching geometry.
     return YES;
@@ -1838,6 +2067,11 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) { [timer invalidate]; return; }
         [strongSelf refreshSettingsEntryButton];
+        // v8 heartbeat: keep .onScrollDown in force while the style
+        // is scrollCollapse (the app's re-render can reset it), and
+        // keep the scrollCollapse subtitle alive and up to date.
+        [strongSelf maintainScrollCollapse];
+        [strongSelf refreshScrollCollapseSubtitle];
     }];
 }
 
@@ -2079,8 +2313,17 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 /// track-summary control, four routes in order, each verified before
 /// it acts — so a tap opens Now Playing whenever the accessory is
 /// there, and never crashes:
-///  1. hit-test (main route, v7): the accessory is kept IN PLACE in
-///     Safari mode (alpha 0, never translated off-screen), so its
+///  0. reveal and trigger (main route, v8): briefly restore the
+///     native UI in place (unhide the tab bar, accessory alpha 1,
+///     capsule hidden), locate the accessory FRESH, hit-test it
+///     with UIKit's real hitTest, press the UIControl / fire the
+///     tap gesture / activate the widest button, and restore
+///     everything synchronously in the same run-loop turn (no
+///     redraw in between, so the tab bar never visibly flashes).
+///     This route does not depend on the accessory having been
+///     found earlier.
+///  1. hit-test (v7): the accessory is kept IN PLACE in Safari
+///     mode (alpha 0, never translated off-screen), so its
 ///     track-name button is still on screen; the tap point is
 ///     hit-tested in accessory coordinates with the plugin's own
 ///     frame walk (manualHitTestInView: — UIKit's hitTest returns
@@ -2101,8 +2344,12 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 /// accessory that had been translated 2000pt off-screen, so UIKit's
 /// hitTest never landed on it. v7's route 1 keeps the accessory in
 /// place and walks frames itself, so it can actually reach the
-/// button.
+/// button — but it still depends on ensureAccessoryView having
+/// located the accessory, and on the track area containing a
+/// UIControl. v8's route 0 removes both dependencies by revealing
+/// the native UI first.
 - (void)openNowPlaying {
+    if ([self openNowPlayingViaReveal]) return;
     if ([self openNowPlayingViaHitTest]) return;
     if ([self openNowPlayingViaTapGesture]) return;
     if ([self openNowPlayingViaWidestAccessoryButton]) return;
@@ -2147,6 +2394,91 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         }
     }
     return nil;
+}
+
+/// Route 0 (v8, main route): REVEAL AND TRIGGER. The v7 routes
+/// all depend on ensureAccessoryView having located the accessory
+/// earlier — and on the track area containing a UIControl. This
+/// route does not: on tap it briefly restores the native UI in
+/// place (unhides the tab bar, sets the accessory alpha back to 1,
+/// hides the plugin's own capsule), forces layout, then locates
+/// the accessory FRESH and hit-tests it with UIKit's real hitTest
+/// (which works now that alpha is 1 and the capsule is out of the
+/// way), presses the UIControl / fires the tap gesture / activates
+/// the widest button, and restores everything synchronously in the
+/// same run-loop turn — no redraw happens in between, so the tab
+/// bar never visibly flashes. If the trigger opens Now Playing,
+/// the sheet covers the restored UI; refreshBarVisibility hides
+/// the capsule while the modal is up. Every path restores the
+/// plugin's UI, success or failure, so a failed attempt leaves
+/// Safari mode exactly as it was.
+- (BOOL)openNowPlayingViaReveal {
+    UITabBarController *tabs = self.tabBarController;
+    if (!tabs || !tabs.view) return NO;
+
+    // Save the plugin's UI state so every path can restore it.
+    BOOL tabBarWasHidden = CodaIsTabBarHidden(tabs);
+    CGFloat accessoryAlpha = self.accessoryView ? self.accessoryView.alpha : -1;
+    BOOL accessoryWasHidden = self.accessoryView ? self.accessoryView.hidden : NO;
+    BOOL capsuleWasHidden = self.barHost ? self.barHost.hidden : NO;
+
+    // Reveal: unhide the tab bar (the accessory may only exist in
+    // the hierarchy while the tab bar is shown), make the
+    // accessory visible, and get the plugin's capsule out of the
+    // hit-test path.
+    CodaSetTabBarHidden(tabs, NO);
+    if (self.accessoryView) {
+        self.accessoryView.hidden = NO;
+        self.accessoryView.alpha = 1.0;
+    }
+    if (self.barHost) self.barHost.hidden = YES;
+    [tabs.view layoutIfNeeded];
+
+    // Locate the accessory FRESH (it may have re-appeared with the
+    // tab bar) and hit-test it with UIKit's real hitTest — alpha is
+    // 1 now, so it works, and the capsule is hidden so it cannot
+    // intercept the point.
+    BOOL triggered = NO;
+    UIView *accessory = [self locateAccessoryInView:tabs.view];
+    if (accessory) {
+        self.accessoryView = accessory;
+        accessory.hidden = NO;
+        accessory.alpha = 1.0;
+        CGFloat w = accessory.bounds.size.width;
+        CGFloat h = accessory.bounds.size.height;
+        if (w > 0 && h > 0) {
+            CGPoint point = CGPointMake(w * 0.25, h * 0.5);
+            UIView *hit = [accessory hitTest:point withEvent:nil];
+            // Walk up to the nearest UIControl and press it.
+            UIView *v = hit;
+            while (v && v != accessory.superview) {
+                if ([v isKindOfClass:[UIControl class]]) {
+                    UIControl *control = (UIControl *)v;
+                    if (control.enabled) {
+                        [control sendActionsForControlEvents:UIControlEventTouchUpInside];
+                        triggered = YES;
+                    }
+                    break;
+                }
+                v = v.superview;
+            }
+            if (!triggered) triggered = [self fireTapGestureInView:accessory];
+            if (!triggered) triggered = [self openNowPlayingViaWidestAccessoryButton];
+        }
+    }
+
+    // Restore synchronously, before the next redraw: the tab bar
+    // never visibly flashes, and Safari mode is exactly as it was.
+    // (If Now Playing opened, the sheet covers the restored UI
+    // anyway, and refreshBarVisibility hides the capsule while
+    // the modal is up.)
+    if (tabBarWasHidden) CodaSetTabBarHidden(tabs, YES);
+    if (self.accessoryView) {
+        self.accessoryView.hidden = accessoryWasHidden;
+        if (accessoryAlpha >= 0) self.accessoryView.alpha = accessoryAlpha;
+    }
+    if (self.barHost) self.barHost.hidden = capsuleWasHidden;
+    return triggered;
 }
 
 /// Route 1: hit-test the accessory's track-summary area and press the
@@ -2591,6 +2923,11 @@ static void collectAccessibleElementsInView(UIView *view,
     // implementation — this call is NOT recursion at runtime.
     [self codaTweak_viewDidAppear:animated];
     [[CodaTweakManager sharedManager] refreshSettingsEntryButton];
+    // v8: every page appearance also re-asserts scrollCollapse
+    // (the new page's render can reset the minimize behaviour)
+    // and refreshes the scrollCollapse subtitle.
+    [[CodaTweakManager sharedManager] maintainScrollCollapse];
+    [[CodaTweakManager sharedManager] refreshScrollCollapseSubtitle];
 }
 
 @end

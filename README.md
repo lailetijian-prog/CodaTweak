@@ -2,7 +2,7 @@
 
 目标：官方 Coda **0.1.6-beta1（build 15）**，bundle `wow.caicai.coda`，最低 iOS 16.0。不越狱：dylib 在打包时注入 IPA，安装时整个包重新签名（AltStore/SideStore）。
 
-## 状态（2026-12-09，v7 已重写，待 CI 编译）
+## 状态（2026-12-09，v8 已重写，待 CI 编译）
 
 - [x] 分析（`ANALYSIS.md`）——可行（带条件）。
 - [x] **地址验证（独立复核）**——所有 PlayerService 地址都用本地解析器从 Mach-O 符号表重新推导，并经反汇编确认。分析里有一处错误，已纠正（见下）。
@@ -20,7 +20,9 @@
 - [x] **v6 已重写**：点胶囊进播放页、滚动收缩、beta3 找不到入口，三个问题都已修（见下节）。
 - [x] **v6 dylib 已编译并交付（2026-12-09）**，但真机上报 4 个问题（见“v7 的 4 项修复”；截图为证）。
 - [x] **v7 已重写**：滚动收缩改原生机制、accessory 留原位、删掉悬浮药丸、设置页检测再放宽（见下节）。
-- [ ] CI 编译 v7 dylib（macos-15）。
+- [x] **v7 dylib 已编译并交付（2026-12-09）**，但真机上报 2 个问题（见“v8 的 2 项修复”）。
+- [x] **v8 已重写**：滚动收缩持续维持 + 叠“歌手 · 专辑”小字、点胶囊进播放页改“先恢复再触发”（见下节）。
+- [ ] CI 编译 v8 dylib（macos-15）。
 - [ ] 真机验证（清单见“安装（给用户）”一节）。
 - [ ] 注入由用户自己做（不代劳）。
 
@@ -114,9 +116,11 @@ v3 之前是“滚动收缩按原始档处理（不实现）”，v4 实现了�
 
 ### v5 自检：滚动收缩的小字（对照分叉版 build 24）
 
-**结论：插件在滚动收缩档下不动官方的 mini player，所以小字是官方 App 自己渲染的原样，插件不会把它弄丢。**
+**结论（v5 时）：插件在滚动收缩档下不动官方的 mini player，所以小字是官方 App 自己渲染的原样，插件不会把它弄丢。**
 
 推演：切到滚动收缩档时，`applyCurrentStyle` 调 `restoreStockBar`，把 accessory 的 transform 还原回原位（`CGAffineTransformIdentity`）、把插件自己的三个胶囊拆掉、停掉 Now Playing 定时器——官方的 mini player accessory 被**原样恢复**，插件从没改过它的内容。插件改不了官方 SwiftUI accessory 里显示什么（那是编译进主程序的 SwiftUI 视图），所以滚动收缩档的小字就是官方 App 本来渲染的那个；自检能保证的是插件恢复 accessory 时不把它压住、不把它藏起来。
+
+**v8 更新（2026-12-09，用户反馈）**：官方 App 自己的 accessory 实际上没有显示“歌手 · 专辑”小字，所以 v8 改成插件自己叠一个小字标签上去（见“v8 的 2 项修复”第 1b 节）——v5 这里的“原样恢复”结论不再够用，滚动收缩档的小字现在由插件的叠加标签提供。
 
 插件自己的胶囊（Safari 档）的小字一直有：歌名 + “歌手 · 专辑”（从 `MPNowPlayingInfoCenter` 读歌手和专辑名，两者都有就“歌手 · 专辑”，只有一个就只显示那个，两个都没有显示“Coda”），过长时横向滚动（跑马灯）。
 
@@ -230,6 +234,37 @@ v3 之前是“滚动收缩按原始档处理（不实现）”，v4 实现了�
 2. 长按原生 tab 栏（原始版本 / 滚动收缩下）。
 3. 长按中间播放窗胶囊（Safari 风格下）。
 4. 系统设置 → Coda → 底栏样式（要注入时把 Settings.bundle 一起放进 IPA）。
+
+## v8 的 2 项修复（2026-12-09，用户试 v7 后反馈）
+
+### 1. 滚动收缩样式对了，但只有切过去那一次能收缩，后面就收不了了；还要加小字“歌手 · 专辑”显示
+
+**1a. 只生效一次的原因**：v7 只在切档那一刻设了一次 `tabBarMinimizeBehavior = .onScrollDown`。App 自己的 SwiftUI 重新渲染（切页面、切歌、界面刷新）之后，会把 tab 栏控制器的这个值改回去，插件没有再补回来，所以第一次能收、后面再滑就收不了了。
+
+**v8 修法——持续维持**：滚动收缩档下不再只设一次。1 秒心跳（设置入口轮询那个定时器）和每次页面出现（`viewDidAppear` 检查点）都会跑 `maintainScrollCollapse`：只要当前档是滚动收缩，就读一遍现在的 `tabBarMinimizeBehavior`（运行时调 getter，iOS 26 才有），不是 `.onScrollDown` 就重新设成 `.onScrollDown`；已经是这个值就不重复设。其他档切过去时 `applyCurrentStyle` 照常设回 `.never`，心跳不会在背后把它改回去。
+
+**1b. 滚动收缩档加小字“歌手 · 专辑”**：分叉版 0.1.5-beta2 的滚动收缩档是有小字的（build 24，`IOSMiniPlayerBar.showsSubtitle`），官方 App 自己的 accessory 不显示小字，插件又改不了 SwiftUI accessory 里面画什么，所以小字只能由插件自己叠上去。
+
+**v8 修法——叠一个小字标签**：滚动收缩档下，插件在原生 accessory 的位置上叠一个自己的小字标签，显示当前歌曲的“歌手 · 专辑”（从 MPNowPlayingInfoCenter 读歌手和专辑名，格式“歌手 · 专辑”，缺一则只显示有的，过长时跑马灯滚动，和分叉版一致）。标签是 `CodaMarqueeLabel`（和 Safari 胶囊里的小字同一个类，11pt、次要文字色）：
+
+- 位置：锚在 accessory 里真正的歌名标签下面（同 x、同宽、往下 1pt）；找不到歌名标签时按几何位置估（封面右边 + 8pt，右边给播放/暂停按钮留 48pt），上下都夹在 accessory 里面，不会溢出被裁掉。
+- 跟随：标签是 accessory 的子视图，tab 栏收起来、accessory 变成 inline 小条时它跟着一起动；`userInteractionEnabled = NO`，永远不挡点按。
+- 刷新：1 秒心跳和每次页面出现时都刷新——歌换了更新文字，SwiftUI 重渲染把标签抹掉了就重新加上。切到别的档时标签拆掉（`restoreStockBar` 和 Safari 档都会拆）。
+
+**自检**：切到滚动收缩档 → `applyCurrentStyle` 设 `.onScrollDown` + 叠小字 → 之后每 1 秒心跳 + 每次页面出现都重新确认行为值和小字；切页面、切歌之后行为值被 App 改回去也会在 1 秒内补回来。
+
+### 2. Safari 样式点播放器还是进不了播放页（v8：先恢复再触发）
+
+**原因**：v7 的手动 frame 遍历跑在 `ensureAccessoryView` 找到的 accessory 上——但这个 accessory 可能从一开始就没找到（官方 App 的 accessory 藏在 SwiftUI 宿主视图里，查找认不出来），后面所有路都是空跑；就算找到了，曲名那块也可能是 Text + onTapGesture，没有 UIControl 可触发。这是第三次修点播放器，必须换个不依赖“accessory 早被找到”的思路。
+
+**v8 修法——先恢复再触发（`openNowPlayingViaReveal`，现在的主路）**：
+
+点胶囊时，插件先把原生界面**在原地短暂恢复出来**——取消隐藏 tab 栏（accessory 只有在 tab 栏显示时才一定在层级里）、把 accessory 的 alpha 设回 1、把自己的胶囊藏起来——再强制布局一次；然后**重新找一次 accessory**（这时它一定在层级里、可见），用 UIKit 真正的 `hitTest`（alpha 是 1 就能用，胶囊也让开了）点中曲名区的 UIControl 就触发它；没有 UIControl 就触发点按手势、再不行就激活最宽的按钮；**最后在同一个 run-loop 里把一切同步恢复原样**（tab 栏重新藏起来、accessory alpha 回 0、胶囊重新显示）——中间没有重绘，tab 栏不会 visibly 闪一下。如果触发成功打开了播放页，播放页的遮罩盖住了恢复好的界面，`refreshBarVisibility` 会在有遮罩时把胶囊藏起来；如果触发失败，Safari 档也和原来一模一样，不会留下任何痕迹。
+
+- accessory 查找也放宽了（配合这条主路）：两遍查找——先跳过 hidden 的视图，找不到再把 hidden 的也算上（tab 栏藏着时 accessory 或它的祖先可能被藏起来）；高度放宽到 30–80pt。
+- v7 的四条路（手动 frame 遍历 / 点按手势 / 最宽按钮 / 提示标签匹配）保留作兜底，`openNowPlaying` 现在是：先恢复再触发 → 手动 frame 遍历 → 点按手势 → 最宽按钮 → 提示标签匹配。每一层都找不到就降级、不闪退，但降级不再等于“什么都不做”——主路不依赖 accessory 早被找到。
+
+**自检**：点胶囊 → 位移 < 10pt → `openNowPlaying` → `openNowPlayingViaReveal`（tab 栏取消隐藏 + accessory alpha 1 + 胶囊隐藏 → `layoutIfNeeded` → 重新定位 accessory → 真实 hitTest 命中曲名区 UIControl → `sendActionsForControlEvents` → 同步恢复 tab 栏隐藏 + accessory alpha 0 + 胶囊显示）。没有任何地址调用；手势那条唯一的私有结构访问包在 `@try/@catch` 里。
 
 ## 旧版 v1 为什么没效果（已确认，2026-12-09）
 
