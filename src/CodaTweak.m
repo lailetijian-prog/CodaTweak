@@ -220,9 +220,9 @@ static uintptr_t CodaLookupSymbolInMainBinary(const char *name) {
     size_t nameLen = strlen(name);
     for (uint32_t i = 0; i < count; i++) {
         const struct nlist_64 *nl = &symbols[i];
-        if (nl->n_strx == 0 || nl->n_strx >= strsize) continue;
+        if (nl->n_un.n_strx == 0 || nl->n_un.n_strx >= strsize) continue;
         if (nl->n_value == 0 || nl->n_sect == 0) continue; // undefined / absolute
-        const char *symName = strings + nl->n_strx;
+        const char *symName = strings + nl->n_un.n_strx;
         if (strncmp(symName, name, nameLen) == 0 && symName[nameLen] == '\0') {
             return (uintptr_t)nl->n_value + slide;
         }
@@ -243,9 +243,9 @@ static uintptr_t CodaLookupAdvanceToNextInMainBinary(void) {
     size_t prefixLen = strlen(kPlayerServiceNextPrefix);
     for (uint32_t i = 0; i < count; i++) {
         const struct nlist_64 *nl = &symbols[i];
-        if (nl->n_strx == 0 || nl->n_strx >= strsize) continue;
+        if (nl->n_un.n_strx == 0 || nl->n_un.n_strx >= strsize) continue;
         if (nl->n_value == 0 || nl->n_sect == 0) continue;
-        const char *symName = strings + nl->n_strx;
+        const char *symName = strings + nl->n_un.n_strx;
         if (strncmp(symName, kPlayerServiceNextPrefix, prefixLen) != 0) continue;
         if (strstr(symName, kPlayerServiceNextContains) == NULL) continue;
         if (!CodaStringEndsWith(symName, kPlayerServiceNextSuffix)) continue;
