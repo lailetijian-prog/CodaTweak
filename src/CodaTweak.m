@@ -1474,6 +1474,28 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 // re-assert .onScrollDown on foreground return (scroll-collapse fix).
 - (void)refreshTabBarController;
 - (void)reassertScrollCollapseAfterForeground;
+// v1.26 re-fix: manual scroll-collapse FALLBACK. The redo's
+// foreground re-assert only re-sets the tabBarMinimizeBehavior
+// VALUE; after background -> foreground the native mechanism's
+// wiring to the current scroll view is gone, and value-setting
+// does not re-establish it (only tab selection re-wires it —
+// that is why one tab tap restores it). So the plugin now ALSO
+// collapses the bar itself: a 0.15s poll reads the main scroll
+// view's contentOffset and hides/shows the tab bar with
+// setTabBarHidden:. This works regardless of the native
+// wiring, and the guards below make sure it never fights the
+// native mechanism when the native mechanism IS working.
+- (void)startScrollCollapseFallbackTimer;
+- (void)stopScrollCollapseFallbackTimer;
+- (void)scrollCollapseFallbackTick;
+- (UIScrollView *)findMainScrollView;
+- (BOOL)tabBarInNormalPosition:(UITabBarController *)tabs;
+@property (nonatomic, strong) NSTimer *scrollFallbackTimer;
+@property (nonatomic, weak) UIScrollView *fallbackScrollView;
+@property (nonatomic, assign) CGFloat fallbackLastOffsetY;
+@property (nonatomic, assign) BOOL fallbackOffsetValid;
+@property (nonatomic, assign) CGFloat fallbackDownAccum;
+@property (nonatomic, assign) CGFloat fallbackUpAccum;
 - (void)applyCurrentStyle;
 - (NSString *)readStyle;
 - (void)setStyle:(NSString *)style;
@@ -1773,6 +1795,9 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     self.lastKnownPortrait = portrait;
     self.orientationKnown = YES;
     if (!portrait) {
+        // v1.26 re-fix: the manual scroll-collapse fallback only
+        // runs in portrait — stop it in landscape.
+        [self stopScrollCollapseFallbackTimer];
         [self restoreStockBar];
         CodaSetTabBarMinimizeBehavior(self.tabBarController, 1); // Never
         return;
@@ -1782,6 +1807,8 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         // Safari: the fork sets .never for every non-scrollCollapse
         // style; the tab bar is hidden here anyway, so minimizing
         // must be off.
+        // v1.26 re-fix: stop the scroll-collapse fallback timer.
+        [self stopScrollCollapseFallbackTimer];
         CodaSetTabBarMinimizeBehavior(self.tabBarController, 1); // Never
         [self applySafariStyle];
     } else if ([style isEqualToString:kStyleScrollCollapse]) {
@@ -1796,8 +1823,16 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         // any more in this style.
         [self restoreStockBar];
         CodaSetTabBarMinimizeBehavior(self.tabBarController, 2); // OnScrollDown
+        // v1.26 re-fix: start the manual scroll-collapse fallback
+        // — it collapses the bar itself when the native
+        // .onScrollDown wiring is lost (e.g. after background ->
+        // foreground), and its guards keep it from fighting the
+        // native mechanism when that mechanism IS working.
+        [self startScrollCollapseFallbackTimer];
     } else {
         // original: stock bar, tab bar always visible.
+        // v1.26 re-fix: stop the scroll-collapse fallback timer.
+        [self stopScrollCollapseFallbackTimer];
         [self restoreStockBar];
         CodaSetTabBarMinimizeBehavior(self.tabBarController, 1); // Never
     }
@@ -1907,6 +1942,209 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         if (!strongSelf) return;
         [strongSelf maintainScrollCollapse];
     });
+}
+
+#pragma mark - Manual scroll-collapse fallback (v1.26 re-fix)
+
+/// v1.26 re-fix, problem 1: manual scroll-collapse fallback.
+///
+/// WHY the redo's fix was not enough: after background ->
+/// foreground, scrolling did not collapse the bar until one tab
+/// tap. The redo re-set the tabBarMinimizeBehavior VALUE on
+/// foreground return (heartbeat + DidBecomeActive + foreground
+/// notification toggle), but the value was already .onScrollDown
+/// — re-setting the same value is a no-op, and even the toggle
+/// (.never -> .onScrollDown) only changes the value: it does not
+/// re-establish the native mechanism's wiring to the current
+/// scroll view. Only tab selection re-wires it (that is why one
+/// tab tap restores it). The fork does not have this problem
+/// because it sets the behaviour DECLARATIVELY in SwiftUI
+/// (IOSMainWindow.swift line 1141:
+/// .tabBarMinimizeBehavior(...)), so SwiftUI re-applies it on
+/// re-render; the plugin sets it imperatively and SwiftUI does
+/// not own it. The redo's toggle also branched on the getter,
+/// which is known to lie (v11), so it could be skipped entirely.
+///
+/// So the plugin now ALSO collapses the bar itself, independent
+/// of the native wiring: a 0.15s poll (NSRunLoopCommonModes, so
+/// it fires while the user is dragging) reads the main scroll
+/// view's contentOffset and hides/shows the tab bar with
+/// setTabBarHidden:. Thresholds are the fork's own
+/// (BottomChromeScrollObserver): hide after 24pt cumulative
+/// scroll down, show after 8pt cumulative scroll up or at top.
+/// It never fights the native mechanism:
+///   - hide only when the tab bar is in its NORMAL position
+///     (frame at the bottom, not translated away) and not already
+///     hidden — if the native mechanism already minimised it
+///     (inline capsule), the frame check says "not normal" and
+///     the fallback stays out of the way;
+///   - show only when setTabBarHidden actually hid it
+///     (CodaIsTabBarHidden == YES) — a natively minimised bar
+///     has isTabBarHidden == NO, so the fallback never shows a
+///     bar the native mechanism minimised.
+/// Polling (not KVO) so there is no observer-lifecycle crash
+/// risk. Only runs in scrollCollapse style, portrait. Only sets
+/// tabBarMinimizeBehavior-adjacent state via setTabBarHidden: —
+/// it never hides any view directly, so the v1.26-first-version
+/// "whole bar disappeared" regression cannot recur.
+- (void)startScrollCollapseFallbackTimer {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self startScrollCollapseFallbackTimer]; });
+        return;
+    }
+    if (self.scrollFallbackTimer) return;
+    self.fallbackOffsetValid = NO;
+    self.fallbackDownAccum = 0;
+    self.fallbackUpAccum = 0;
+    self.scrollFallbackTimer = [NSTimer timerWithTimeInterval:0.15
+                                                       target:self
+                                                     selector:@selector(scrollCollapseFallbackTick)
+                                                     userInfo:nil
+                                                      repeats:YES];
+    [[NSRunLoop mainRunLoop] addTimer:self.scrollFallbackTimer forMode:NSRunLoopCommonModes];
+}
+
+- (void)stopScrollCollapseFallbackTimer {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self stopScrollCollapseFallbackTimer]; });
+        return;
+    }
+    [self.scrollFallbackTimer invalidate];
+    self.scrollFallbackTimer = nil;
+    self.fallbackScrollView = nil;
+    self.fallbackOffsetValid = NO;
+    self.fallbackDownAccum = 0;
+    self.fallbackUpAccum = 0;
+}
+
+/// Find the page's main vertical scroll view: the largest
+/// UIScrollView under tabs.view whose content is taller than its
+/// bounds by more than 50pt and whose height is over 200pt (a
+/// real page list, not a horizontal shelf — shelves scroll
+/// sideways, so their vertical overflow is ~0 — and not a small
+/// nested scroller). Re-found whenever the cached one leaves the
+/// window or stops being scrollable (tab switch, page push).
+- (UIScrollView *)findMainScrollView {
+    UITabBarController *tabs = self.tabBarController;
+    UIView *container = tabs ? tabs.view : nil;
+    if (!container) return nil;
+    __block UIScrollView *best = nil;
+    __block CGFloat bestArea = 0;
+    __block NSInteger remaining = 1500; // node budget: a deep
+    // SwiftUI hierarchy must never stall the main thread.
+    __block void (^walk)(UIView *);
+    walk = ^(UIView *view) {
+        if (!view || remaining <= 0) return;
+        remaining--;
+        for (UIView *sub in view.subviews) {
+            if (remaining <= 0) break;
+            if ([sub isKindOfClass:[UIScrollView class]]) {
+                UIScrollView *sv = (UIScrollView *)sub;
+                CGFloat h = sv.bounds.size.height;
+                CGFloat overflow = sv.contentSize.height - h;
+                if (h > 200 && overflow > 50) {
+                    CGFloat area = sv.bounds.size.width * h;
+                    if (area > bestArea) { bestArea = area; best = sv; }
+                }
+            }
+            walk(sub);
+        }
+    };
+    walk(container);
+    return best;
+}
+
+/// Is the tab bar in its NORMAL (fully visible, bottom-anchored)
+/// position? The native .onScrollDown minimisation translates
+/// the tab bar down off the bottom edge (or collapses it), so a
+/// minimised bar's frame top sits at/below the container bottom
+/// — or its alpha is 0 / it is hidden. This check is what keeps
+/// the fallback from hiding a bar the native mechanism already
+/// minimised (and from double-hiding a bar it hid itself:
+/// setTabBarHidden:YES sets hidden=YES, so the check then
+/// returns NO until the bar is shown again).
+- (BOOL)tabBarInNormalPosition:(UITabBarController *)tabs {
+    if (!tabs) return NO;
+    UITabBar *bar = tabs.tabBar;
+    if (!bar || !bar.window || bar.hidden || bar.alpha <= 0) return NO;
+    UIView *container = tabs.view;
+    if (!container) return NO;
+    CGRect frame = [bar.superview convertRect:bar.frame toView:container];
+    CGFloat viewH = container.bounds.size.height;
+    if (viewH <= 0) return NO;
+    // Normal: the bar's top edge is well above the bottom edge.
+    // Minimised: the bar slid down, so its top is at (or below)
+    // the bottom edge. 5pt slack for rounding.
+    if (CGRectGetMinY(frame) >= viewH - 5) return NO;
+    return YES;
+}
+
+- (void)scrollCollapseFallbackTick {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self scrollCollapseFallbackTick]; });
+        return;
+    }
+    // Guards: only in scrollCollapse style, portrait, enabled,
+    // with a live tab bar controller. Any style change or
+    // rotation stops the timer (see applyCurrentStyle), so this
+    // is belt-and-braces.
+    if (!self.enabled) return;
+    if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
+    if (![self isPortraitInterface]) return;
+    UITabBarController *tabs = self.tabBarController;
+    if (!tabs || !tabs.view.window) return;
+
+    // (Re-)find the main scroll view when the cache is stale.
+    UIScrollView *sv = self.fallbackScrollView;
+    if (!sv || !sv.window || sv.contentSize.height - sv.bounds.size.height <= 50) {
+        sv = [self findMainScrollView];
+        self.fallbackScrollView = sv;
+        self.fallbackOffsetValid = NO;
+        self.fallbackDownAccum = 0;
+        self.fallbackUpAccum = 0;
+    }
+    if (!sv) return;
+
+    CGFloat y = sv.contentOffset.y;
+    if (!self.fallbackOffsetValid) {
+        self.fallbackLastOffsetY = y;
+        self.fallbackOffsetValid = YES;
+        return;
+    }
+    CGFloat delta = y - self.fallbackLastOffsetY;
+    self.fallbackLastOffsetY = y;
+    if (delta > 0) {
+        self.fallbackDownAccum += delta;
+        self.fallbackUpAccum = 0;
+    } else if (delta < 0) {
+        self.fallbackUpAccum += -delta;
+        self.fallbackDownAccum = 0;
+    }
+    // At top: always show (and reset the accumulators).
+    if (y <= 0) {
+        self.fallbackDownAccum = 0;
+        self.fallbackUpAccum = 0;
+        if (CodaIsTabBarHidden(tabs)) CodaSetTabBarHidden(tabs, NO);
+        return;
+    }
+    // Scrolled down far enough: hide — but only if the tab bar
+    // is in its normal position and not already hidden (so the
+    // fallback never touches a natively minimised bar).
+    if (self.fallbackDownAccum >= 24) {
+        if (!CodaIsTabBarHidden(tabs) && [self tabBarInNormalPosition:tabs]) {
+            CodaSetTabBarHidden(tabs, YES);
+        }
+        self.fallbackDownAccum = 0;
+        return;
+    }
+    // Scrolled up enough: show — but only if setTabBarHidden
+    // actually hid it; a natively minimised bar has
+    // isTabBarHidden == NO, so this never un-minimises one.
+    if (self.fallbackUpAccum >= 8) {
+        if (CodaIsTabBarHidden(tabs)) CodaSetTabBarHidden(tabs, NO);
+        self.fallbackUpAccum = 0;
+        return;
+    }
 }
 
 #pragma mark - Orientation (v10: portrait only)
