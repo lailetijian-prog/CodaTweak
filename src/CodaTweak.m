@@ -2365,10 +2365,18 @@ static NSString *CodaShortClassName(Class cls) {
 /// minimised capsule (~48x48, < 25% of the tab bar width) and
 /// the full tab bar (~378x62, > 50% of the tab bar width).
 /// Relative widths, not absolute points, so it holds on any
-/// device width. Class match is by suffix: on this iOS 26 build
-/// NSStringFromClass returns "UIKit._UITabBarItemPlatterView"
-/// (Swift class with module prefix) — hasSuffix also matches a
-/// plain "_UITabBarItemPlatterView". Bounded walk (500 nodes);
+/// device width. Class match is by suffix, and BOTH platter
+/// class names must be accepted: the minimised capsule is
+/// "UIKit._UITabBarPlatterView" (48x48) while the full tab bar
+/// is "UIKit._UITabBarItemPlatterView" (378x62) — the capsule
+/// lacks the "Item" in the middle, so a single
+/// "_UITabBarItemPlatterView" suffix misses it entirely.
+/// (12:41 log, v1.26 redo 9: "PLATTER not found min=0 full=1"
+/// while the dump showed the 48x48 _UITabBarPlatterView right
+/// there — that one-line miss was the whole bug.) The
+/// ContentView/BadgeContainerView children end in "ContentView"
+/// / "BadgeContainerView", so the two exact suffixes do not
+/// match them. Bounded walk (500 nodes);
 /// collects ALL matches into the arrays (ghosting can stack two
 /// full bars).
 - (void)findPlattersInView:(UIView *)view tabBarWidth:(CGFloat)tabBarWidth
@@ -2379,7 +2387,9 @@ static NSString *CodaShortClassName(Class cls) {
     for (UIView *sub in view.subviews) {
         if (*remaining <= 0) return;
         (*remaining)--;
-        if ([NSStringFromClass([sub class]) hasSuffix:@"_UITabBarItemPlatterView"]) {
+        NSString *subCls = NSStringFromClass([sub class]);
+        if ([subCls hasSuffix:@"_UITabBarPlatterView"] ||
+            [subCls hasSuffix:@"_UITabBarItemPlatterView"]) {
             CGFloat w = sub.bounds.size.width;
             if (w < tabBarWidth * 0.25) [minimized addObject:sub];
             else if (w > tabBarWidth * 0.5) [full addObject:sub];

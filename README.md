@@ -2,6 +2,14 @@
 
 目标：官方 Coda（已在 0.1.6-beta1 和 0.1.6-beta3 上验证），最低 iOS 16.0；只认主程序可执行文件名 `CodaIOS`，不认 bundle ID 和版本号。不越狱：dylib 在打包时注入 IPA，安装时整个包重新签名（AltStore/SideStore）。
 
+## v1.26（第十次重做，2026-12-10）：只修 platter 类名匹配，第九版的 bug
+
+**底子：第九版（`d72a5c2`）。** 只改这一处，其他什么都不动。
+
+**第九版为什么没生效（主人 12:41 的日志）：** `PLATTER not found min=0 full=1`——插件找到了完整 platter（full=1），但没找到最小化胶囊（min=0），所以切换一次都没触发。她滚到 offY=938，底栏一次都没藏（`hid=0`，`tabBarY=829`）。但 dump 里最小化胶囊明明在：`UIKit._UITabBarPlatterView (48x48 @y=836) hid=1`。**原因：两个 platter 的类名不一样。** 最小化胶囊是 `UIKit._UITabBarPlatterView`（48x48），完整 tab 栏是 `UIKit._UITabBarItemPlatterView`（378x62）。第九版按后缀 `_UITabBarItemPlatterView` 匹配，只认完整那个，最小化那个因为少了 "Item" 三个字被漏掉了。大小区分（小 <25%、大 >50%）是对的，但类名那关先把最小化胶囊筛掉了。佐证：最小化胶囊里的 content view 是 `_TtCC5UIKit20_UITabBarPlatterViewP33_...ContentView`（48x48），泛型参数也是 `_UITabBarPlatterView`，不是 `_UITabBarItemPlatterView`。
+
+**这一版改了什么：** `findPlattersInView` 的类名匹配改成两个后缀都认——`_UITabBarPlatterView` 或 `_UITabBarItemPlatterView`，再按大小分（小 <25% 是最小化胶囊，大 >50% 是完整 tab 栏）。两个精确后缀不会误认 ContentView/BadgeContainerView（它们以 "ContentView"/"BadgeContainerView" 结尾）。切换逻辑、阈值（下滚 ≥24pt 缩、回顶部恢复、没有 8pt 往上滚恢复）、0.25 秒淡入淡出、切后台回来才接管、点 tab/原生动了就让位、两个同时可见就强制切到目标态，全部照第九版，一行没动。Safari 一行没动。
+
 ## v1.26（第九次重做，2026-12-10）：原生 platter 切换修滚动收缩切后台回来
 
 **底子：第八版（`5ee41cba`，v1.25 + 诊断日志）。** 诊断日志全部留着，只修滚动收缩切后台回来这一个问题，不碰 Safari。
