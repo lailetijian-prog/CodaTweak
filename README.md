@@ -2,6 +2,19 @@
 
 目标：官方 Coda（已在 0.1.6-beta1 和 0.1.6-beta3 上验证），最低 iOS 16.0；只认主程序可执行文件名 `CodaIOS`，不认 bundle ID 和版本号。不越狱：dylib 在打包时注入 IPA，安装时整个包重新签名（AltStore/SideStore）。
 
+## v1.26（第十二次重做，2026-12-10）：只修 frame——platter 切了，tab 栏 frame 没缩
+
+**底子：第十一版（`f6322c8`）。** scroll view 跟踪和 platter 匹配都已经对了，别再动它们；只修 frame。Safari 一行没动。
+
+**第十一版为什么还是不行（主人 13:12 的日志）：** scroll view 跟踪修好了——`SCROLL cand 0x12c080000 420x912 offY=2196 contentH=5524 <= tracked`，盯住的 view 在动，offY 从 1690 涨到 2196；切换也触发了：`PLATTER switch to minimized offY=1690 (down)`。dump 里 platter 状态也是对的：最小化胶囊 48x48 `hid=0`（显示），完整 tab 栏 378x62 `hid=1`（藏起）。**但 `UITabBar (420x83 @y=829) hid=0`，心跳 `tabBarY=829 tabBarH=83 hid=0`——tab 栏自己的 frame 一点没变，还是 420 宽、83 高**；容器 `UIKit._UITabBarContainerWrapperView (420x139 @y=773)` 也是满宽 139 高。只切 platter 的 hidden 不改 frame，底部还是占着一整条的宽度和高度，视觉上就还是“一整条底栏”，不是左边一个悬浮小胶囊。
+
+**这一版改了什么：**
+- 切换到最小化时，同时把 tab 栏的 frame 缩到最小化胶囊的 rect（胶囊在 tabs.view 里的位置，展开时先存下来，缩的时候按这个来，不会漂移），胶囊自己的 frame 改成 tab 栏 bounds (0,0,48,48)，容器 wrapper 也跟着缩到同一个 rect（clipsToBounds 关掉，免得裁掉 tab 栏）；恢复展开时，把存下来的满宽 frame 都还回去。frame 变化和 0.25 秒淡入淡出在同一个动画里。
+- 系统 layout 会把 frame 打回满宽：1 秒心跳里加了 `maintainPlatterFrames`——只在插件已缩、且 frame 又被打回满宽时补回去，不会每跳硬写；切换动画进行中跳过。每次补写记 `PLATTER frame reapply … streak=N`，写清前后尺寸。
+- frame 缩不下去的 fallback：连续 3 跳都要补写，说明系统每次 layout 都强制满宽——这时把 tab 栏自己的背景/毛玻璃层（`Background` 的那个子 view，platter 子树不碰）藏掉，只留 48x48 胶囊可见，并记 `PLATTER frame stuck tabBar=… wrapper=… mini=… bg=hidden/notfound`，写明三个 frame 的实际值。展开时背景恢复。
+- 点 tab 让位、原生自己动了 platter 让位时，frame 也跟着对齐到让位后的状态，不留插件缩过的 frame 在原生展开的 platter 下面。
+- 其他什么都没动：scroll view 跟踪（候选收集 + 在动的那个 + CommonModes 心跳）、platter 类名匹配、阈值（下滚 ≥24pt 缩、回顶部恢复、没有 8pt 往上滚恢复）、0.25 秒淡入淡出、切后台回来才接管、点 tab/原生动了就让位、两个同时可见就强制切到目标态，全部照第十一版。**不调 `setTabBarHidden`。** 没带回 appearance cycle、0.12 秒异步重试、方法枚举、切 tab 回放。
+
 ## v1.26（第十一次重做，2026-12-10）：只修 scroll view 的发现与跟踪
 
 **底子：第十版（`b29defd`）。** platter 匹配已经对了（两个类名都认），别再动它；只修 scroll view 的发现与跟踪。Safari 一行没动。

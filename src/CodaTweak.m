@@ -1454,6 +1454,35 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, assign) CFAbsoluteTime platterSwitchUntil;
 @property (nonatomic, assign) NSInteger platterSwitchGeneration;
 @property (nonatomic, assign) BOOL platterNotFoundLogged;
+// v1.26 (twelfth pass): frame shrink. The eleventh pass proved
+// the platter hidden-states switch correctly (13:12 log: mini
+// 48x48 hid=0, full 378x62 hid=1, "PLATTER switch to minimized
+// offY=1690 (down)") but the UITabBar frame stays 420x83 — its
+// own glass still spans the full width, so the bottom still
+// looks like a full bar. Minimising must ALSO shrink the tab
+// bar frame to the minimised capsule's rect (and the container
+// wrapper with it); expanding restores the saved full frames.
+// The system layout resets the frame, so the 1s heartbeat
+// re-applies it while plugin-minimised — only when it drifted
+// back to full width, never a blind write every tick.
+// platterMiniTargetFrame is the capsule rect in tabs.view
+// coords, captured while expanded (stable regardless of the
+// tab bar's current frame); the tab bar / wrapper targets are
+// derived from it. platterFrameReapplyStreak counts
+// consecutive ticks that needed a re-apply; at 3 the frame is
+// stuck (the system forces full width on every layout) and the
+// fallback hides the tab bar's own background/glass layer
+// instead, leaving only the 48x48 capsule visible.
+@property (nonatomic, assign) CGRect platterTabBarFullFrame;
+@property (nonatomic, assign) BOOL platterTabBarFullFrameKnown;
+@property (nonatomic, assign) CGRect platterMiniFullFrame;
+@property (nonatomic, assign) CGRect platterMiniTargetFrame;
+@property (nonatomic, assign) BOOL platterMiniFrameKnown;
+@property (nonatomic, assign) CGRect platterWrapperFullFrame;
+@property (nonatomic, assign) BOOL platterWrapperFullFrameKnown;
+@property (nonatomic, assign) BOOL platterWrapperClipsToBounds;
+@property (nonatomic, assign) NSInteger platterFrameReapplyStreak;
+@property (nonatomic, assign) BOOL platterTabBarBackgroundHidden;
 // v1.26 (eleventh pass): scroll-view tracking. The first-match
 // finder (mainScrollViewForSelectedTab) returns the FIRST
 // vertically scrollable scroll view in DFS order — but the tab
@@ -1567,6 +1596,14 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)switchPlatters:(NSArray<UIView *> *)minis fulls:(NSArray<UIView *> *)fulls minimized:(BOOL)minimized offY:(CGFloat)offY reason:(NSString *)reason;
 - (void)restorePlattersToExpanded;
 - (void)findPlattersInView:(UIView *)view tabBarWidth:(CGFloat)tabBarWidth minimized:(NSMutableArray<UIView *> *)minimized full:(NSMutableArray<UIView *> *)full remaining:(NSInteger *)remaining;
+// v1.26 (twelfth pass): frame shrink for the platter minimize.
+- (UIView *)platterTabBarWrapperView;
+- (void)savePlatterFullFramesWithMinis:(NSArray<UIView *> *)minis;
+- (void)setPlatterFramesMinimized:(BOOL)minimized minis:(NSArray<UIView *> *)minis logPrefix:(NSString *)logPrefix;
+- (void)maintainPlatterFrames;
+- (void)hideTabBarBackgroundView:(BOOL)hide;
+- (BOOL)hideTabBarBackgroundInView:(UIView *)view hide:(BOOL)hide remaining:(NSInteger *)remaining;
+- (NSString *)platterShortFrame:(CGRect)frame;
 
 @end
 
@@ -2003,6 +2040,10 @@ static NSString *CodaShortClassName(Class cls) {
         strongSelf.platterLastSelectedIndex = -1;
         strongSelf.platterStateKnown = NO;
         strongSelf.platterNotFoundLogged = NO;
+        // v1.26 (twelfth pass): fresh frame-shrink streak for
+        // this foreground return (the background state is gone
+        // either way — a stuck-frame count must not carry over).
+        strongSelf.platterFrameReapplyStreak = 0;
         // v1.26 (eleventh pass): reset the scroll-view tracker
         // too — a background return can rebuild the hierarchy,
         // so the next heartbeat re-picks the tracked view from
@@ -2605,6 +2646,16 @@ static NSString *CodaShortClassName(Class cls) {
 /// minimise; back at the top (offY <= 0) → expand; scrolling up
 /// mid-list does NOTHING (no up-8pt restore — user: not needed);
 /// a tab tap restores natively (not our job).
+/// v1.26 (twelfth pass): hidden-states alone are NOT enough —
+/// the 13:12 log proved the switch fires and the platters are
+/// right (mini hid=0, full hid=1) while the UITabBar frame stays
+/// 420x83, so its own glass still spans the full width.
+/// Minimising also shrinks the tab bar frame to the capsule
+/// rect (and the container wrapper with it); expanding restores
+/// the saved full frames. The heartbeat re-applies the frame
+/// when the system layout resets it; if it will not stay shrunk
+/// (3 consecutive re-applies) the fallback hides the tab bar's
+/// own background layer instead. Still no setTabBarHidden.
 
 /// Find the two native platters inside the tab bar: the small
 /// minimised capsule (~48x48, < 25% of the tab bar width) and
@@ -2670,6 +2721,13 @@ static NSString *CodaShortClassName(Class cls) {
         if (v.hidden || v.alpha < 1.0) { v.hidden = NO; v.alpha = 1.0; changed = YES; }
     }
     if (changed) [self diagLog:@"PLATTER restored expanded"];
+    // v1.26 (twelfth pass): also restore the frames the shrink
+    // changed (tab bar + wrapper + mini platter) and unhide the
+    // background layer if the stuck-frame fallback hid it. No-op
+    // when nothing was ever shrunk (full frames unknown).
+    [self setPlatterFramesMinimized:NO minis:minis logPrefix:@"restore"];
+    if (self.platterTabBarBackgroundHidden) [self hideTabBarBackgroundView:NO];
+    self.platterFrameReapplyStreak = 0;
     // Neutralise any in-flight switch animation so its completion
     // cannot re-hide a platter after this restore.
     self.platterSwitchGeneration++;
@@ -2705,6 +2763,21 @@ static NSString *CodaShortClassName(Class cls) {
         self.platterWiringBroken = NO;
         self.platterStateKnown = NO;
         [self diagLog:@"PLATTER tab changed sel=%ld, native wiring back", (long)selected];
+        // v1.26 (twelfth pass): yield the frames too — a tab tap
+        // hands the bar back to the native side, so a
+        // plugin-shrunk frame must not linger under the native
+        // expanded platters.
+        if (self.platterMinimizedByPlugin) {
+            NSMutableArray<UIView *> *tabMinis = [NSMutableArray array];
+            NSMutableArray<UIView *> *tabFulls = [NSMutableArray array];
+            NSInteger tabRemaining = 500;
+            [self findPlattersInView:tabs.tabBar tabBarWidth:tabs.tabBar.bounds.size.width
+                           minimized:tabMinis full:tabFulls remaining:&tabRemaining];
+            [self setPlatterFramesMinimized:NO minis:tabMinis logPrefix:@"tab"];
+            if (self.platterTabBarBackgroundHidden) [self hideTabBarBackgroundView:NO];
+            self.platterFrameReapplyStreak = 0;
+            self.platterMinimizedByPlugin = NO;
+        }
         self.platterLastSelectedIndex = selected;
         self.platterLastSelectedStyle = style;
         return;
@@ -2796,6 +2869,14 @@ static NSString *CodaShortClassName(Class cls) {
         self.platterWiringBroken = NO;
         self.platterStateKnown = NO;
         [self diagLog:@"PLATTER native moved, standing down"];
+        // v1.26 (twelfth pass): align the frames with the state
+        // the native side just chose, so a plugin-shrunk frame
+        // does not linger under native-expanded platters (or
+        // vice versa).
+        [self setPlatterFramesMinimized:currentMinimized minis:minis logPrefix:@"native"];
+        if (!currentMinimized && self.platterTabBarBackgroundHidden) [self hideTabBarBackgroundView:NO];
+        self.platterFrameReapplyStreak = 0;
+        self.platterMinimizedByPlugin = currentMinimized;
         return;
     }
     if (currentMinimized == minimized) {
@@ -2826,12 +2907,19 @@ static NSString *CodaShortClassName(Class cls) {
         minimized ? @"minimized" : @"expanded", offY, reason];
     self.platterMinimizedByPlugin = minimized;
     self.platterStateKnown = YES;
+    // v1.26 (twelfth pass): shrink the tab bar frame to the
+    // capsule too (hidden-states alone leave the 420x83 glass
+    // spanning the full width — 13:12 log). Save the full frames
+    // first (only when currently expanded), then change frames
+    // inside the same 0.25s animation as the alpha crossfade.
+    [self savePlatterFullFramesWithMinis:minis];
     __weak typeof(self) weakSelf = self;
     [UIView animateWithDuration:0.25 delay:0
                         options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
                      animations:^{
         for (UIView *v in show) v.alpha = 1.0;
         for (UIView *v in hide) v.alpha = 0.0;
+        [weakSelf setPlatterFramesMinimized:minimized minis:minis logPrefix:minimized ? @"->min" : @"->exp"];
     } completion:^(BOOL finished) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
@@ -2839,6 +2927,220 @@ static NSString *CodaShortClassName(Class cls) {
         for (UIView *v in hide) { v.hidden = YES; v.alpha = 1.0; }
         for (UIView *v in show) { v.alpha = 1.0; }
     }];
+}
+
+/// v1.26 (twelfth pass): frame shrink for the platter
+/// minimize. Hidden-states alone leave the UITabBar frame at
+/// 420x83 — its own glass still spans the full width (13:12
+/// log) — so minimising also shrinks the tab bar frame to the
+/// minimised capsule's rect, and the container wrapper with it.
+
+/// Nearest ancestor of the tab bar whose class is the iOS 26
+/// tab-bar container wrapper. Nil when the hierarchy has no
+/// wrapper (then only the tab bar frame is shrunk).
+- (UIView *)platterTabBarWrapperView {
+    UITabBarController *tabs = self.tabBarController;
+    if (!tabs || !tabs.tabBar) return nil;
+    UIView *v = tabs.tabBar.superview;
+    while (v && v != tabs.view) {
+        if ([NSStringFromClass([v class]) hasSuffix:@"TabBarContainerWrapperView"]) return v;
+        v = v.superview;
+    }
+    return nil;
+}
+
+/// Save the full frames once, before the first shrink, so
+/// expanding can restore exactly what was there. Only captures
+/// while the bar is expanded (tab bar at full width); saving a
+/// shrunk frame as "full" would corrupt the restore. Re-saves
+/// when the width changed (rotation moved to a new width).
+/// platterMiniTargetFrame is the capsule rect in tabs.view
+/// coords — stable whatever the tab bar's current frame is, so
+/// the minimise target never drifts if the system resets the
+/// platter frame without resetting the tab bar frame.
+- (void)savePlatterFullFramesWithMinis:(NSArray<UIView *> *)minis {
+    UITabBarController *tabs = self.tabBarController;
+    if (!tabs || !tabs.tabBar || !tabs.tabBar.superview || !tabs.view) return;
+    CGFloat fullW = tabs.tabBar.superview.bounds.size.width;
+    if (tabs.tabBar.frame.size.width < fullW * 0.5) return;
+    if (self.platterTabBarFullFrameKnown &&
+        fabs(self.platterTabBarFullFrame.size.width - tabs.tabBar.frame.size.width) < 1.0) return;
+    self.platterTabBarFullFrame = tabs.tabBar.frame;
+    self.platterTabBarFullFrameKnown = YES;
+    UIView *mini = nil;
+    for (UIView *v in minis) { if (!v.hidden) { mini = v; break; } }
+    if (!mini) mini = minis.firstObject;
+    if (mini) {
+        self.platterMiniFullFrame = mini.frame;
+        self.platterMiniTargetFrame = [tabs.view convertRect:mini.frame fromView:tabs.tabBar];
+        self.platterMiniFrameKnown = YES;
+    }
+    UIView *wrapper = [self platterTabBarWrapperView];
+    if (wrapper) {
+        self.platterWrapperFullFrame = wrapper.frame;
+        self.platterWrapperClipsToBounds = wrapper.clipsToBounds;
+        self.platterWrapperFullFrameKnown = YES;
+    }
+}
+
+/// Set the tab bar / wrapper / minimised-platter frames for the
+/// desired state. No animation here — the caller wraps it in
+/// the 0.25s crossfade (switch) or calls it directly (restore /
+/// heartbeat re-apply). Minimised: tab bar frame = the capsule
+/// rect, mini platter frame = tab bar bounds (0,0,48,48),
+/// wrapper frame = the same rect in tabs.view coords with
+/// clipsToBounds off (the wrapper is a transparent container;
+/// shrinking it must never clip the tab bar). Expanded: restore
+/// the saved full frames. Logs one line when logPrefix is set
+/// and a frame actually changed.
+- (void)setPlatterFramesMinimized:(BOOL)minimized minis:(NSArray<UIView *> *)minis logPrefix:(NSString *)logPrefix {
+    UITabBarController *tabs = self.tabBarController;
+    if (!tabs || !tabs.tabBar || !tabs.tabBar.superview || !tabs.view) return;
+    UIView *mini = nil;
+    for (UIView *v in minis) { if (!v.hidden) { mini = v; break; } }
+    if (!mini) mini = minis.firstObject;
+    UIView *wrapper = [self platterTabBarWrapperView];
+    CGRect beforeTabBar = tabs.tabBar.frame;
+    CGRect beforeWrapper = wrapper ? wrapper.frame : CGRectZero;
+    if (minimized) {
+        if (!mini) return;
+        // Target capsule rect in tabs.view coords: the saved one
+        // (captured while expanded), else the mini's current
+        // rect — valid while the tab bar is full-width, which is
+        // when the maintenance re-apply runs. Converting the
+        // saved (21,7) natural mini frame from a shrunk tab bar
+        // would double the offset, so never do that.
+        CGRect targetInTabsView;
+        if (self.platterMiniFrameKnown) {
+            targetInTabsView = self.platterMiniTargetFrame;
+        } else {
+            targetInTabsView = [tabs.view convertRect:mini.frame fromView:tabs.tabBar];
+        }
+        if (targetInTabsView.size.width <= 0 || targetInTabsView.size.height <= 0) return;
+        tabs.tabBar.frame = [tabs.tabBar.superview convertRect:targetInTabsView fromView:tabs.view];
+        mini.frame = tabs.tabBar.bounds;
+        if (wrapper) {
+            wrapper.frame = [wrapper.superview convertRect:targetInTabsView fromView:tabs.view];
+            wrapper.clipsToBounds = NO;
+        }
+    } else {
+        if (self.platterTabBarFullFrameKnown) tabs.tabBar.frame = self.platterTabBarFullFrame;
+        if (mini && self.platterMiniFrameKnown) mini.frame = self.platterMiniFullFrame;
+        if (wrapper && self.platterWrapperFullFrameKnown) {
+            wrapper.frame = self.platterWrapperFullFrame;
+            wrapper.clipsToBounds = self.platterWrapperClipsToBounds;
+        }
+        // Expanding clears the stuck-frame fallback (background
+        // back on) and the re-apply streak.
+        if (self.platterTabBarBackgroundHidden) [self hideTabBarBackgroundView:NO];
+        self.platterFrameReapplyStreak = 0;
+    }
+    if (logPrefix) {
+        BOOL tabBarMoved = (beforeTabBar.origin.x != tabs.tabBar.frame.origin.x ||
+                            beforeTabBar.origin.y != tabs.tabBar.frame.origin.y ||
+                            beforeTabBar.size.width != tabs.tabBar.frame.size.width ||
+                            beforeTabBar.size.height != tabs.tabBar.frame.size.height);
+        BOOL wrapperMoved = wrapper && (beforeWrapper.origin.x != wrapper.frame.origin.x ||
+                                        beforeWrapper.origin.y != wrapper.frame.origin.y ||
+                                        beforeWrapper.size.width != wrapper.frame.size.width ||
+                                        beforeWrapper.size.height != wrapper.frame.size.height);
+        if (tabBarMoved || wrapperMoved) {
+            [self diagLog:@"PLATTER frame %@ tabBar %@->%@ wrapper %@->%@",
+                logPrefix,
+                [self platterShortFrame:beforeTabBar], [self platterShortFrame:tabs.tabBar.frame],
+                wrapper ? [self platterShortFrame:beforeWrapper] : @"-",
+                wrapper ? [self platterShortFrame:wrapper.frame] : @"-"];
+        }
+    }
+}
+
+/// 1s heartbeat guard (timer, right after updatePlatterMinimize):
+/// while the plugin holds the bar minimised, the system layout
+/// can reset the tab bar frame to full width. Re-apply the
+/// shrunk frame — only when it drifted back to full width,
+/// never a blind write every tick. Skipped while a switch
+/// animation is in flight, and once the background fallback is
+/// in effect. After 3 consecutive re-applies the frame is stuck
+/// (the system forces full width on every layout): hide the tab
+/// bar's own background/glass layer instead, so only the 48x48
+/// capsule shows, and log the actual frames so the next
+/// screenshot shows where it stuck.
+- (void)maintainPlatterFrames {
+    if (![NSThread isMainThread]) return;
+    if (!self.enabled) return;
+    if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
+    if (![self isPortraitInterface]) return;
+    if (!self.platterMinimizedByPlugin || !self.platterStateKnown) return;
+    if (!self.platterWiringBroken) return;
+    if (CFAbsoluteTimeGetCurrent() < self.platterSwitchUntil) return;
+    if (self.platterTabBarBackgroundHidden) return;
+    UITabBarController *tabs = self.tabBarController;
+    if (!tabs || !tabs.tabBar || !tabs.tabBar.superview) return;
+    CGFloat fullW = tabs.tabBar.superview.bounds.size.width;
+    if (tabs.tabBar.frame.size.width < fullW * 0.5) {
+        if (self.platterFrameReapplyStreak > 0) self.platterFrameReapplyStreak = 0;
+        return;
+    }
+    self.platterFrameReapplyStreak++;
+    NSMutableArray<UIView *> *minis = [NSMutableArray array];
+    NSMutableArray<UIView *> *fulls = [NSMutableArray array];
+    NSInteger remaining = 500;
+    [self findPlattersInView:tabs.tabBar tabBarWidth:tabs.tabBar.bounds.size.width
+                   minimized:minis full:fulls remaining:&remaining];
+    NSString *prefix = (self.platterFrameReapplyStreak <= 3)
+        ? [NSString stringWithFormat:@"reapply streak=%ld", (long)self.platterFrameReapplyStreak] : nil;
+    [self setPlatterFramesMinimized:YES minis:minis logPrefix:prefix];
+    if (self.platterFrameReapplyStreak == 3) {
+        UIView *wrapper = [self platterTabBarWrapperView];
+        BOOL hidBg = [self hideTabBarBackgroundView:YES];
+        if (hidBg) self.platterTabBarBackgroundHidden = YES;
+        UIView *mini = minis.firstObject;
+        [self diagLog:@"PLATTER frame stuck tabBar=%@ wrapper=%@ mini=%@ bg=%@",
+            [self platterShortFrame:tabs.tabBar.frame],
+            wrapper ? [self platterShortFrame:wrapper.frame] : @"-",
+            mini ? [self platterShortFrame:mini.frame] : @"-",
+            hidBg ? @"hidden" : @"notfound"];
+    }
+}
+
+/// Hide / unhide the tab bar's own background/glass layer (the
+/// full-width strip that stays visible even when the full
+/// platter is hidden). Recursive bounded walk of the tab bar
+/// subtree, skipping platter subtrees entirely — the capsule's
+/// own glass lives in the platter and is never touched. Returns
+/// whether a background view was found.
+- (BOOL)hideTabBarBackgroundView:(BOOL)hide {
+    UITabBarController *tabs = self.tabBarController;
+    if (!tabs || !tabs.tabBar) return NO;
+    NSInteger remaining = 300;
+    BOOL found = [self hideTabBarBackgroundInView:tabs.tabBar hide:hide remaining:&remaining];
+    if (found) self.platterTabBarBackgroundHidden = hide;
+    return found;
+}
+
+- (BOOL)hideTabBarBackgroundInView:(UIView *)view hide:(BOOL)hide remaining:(NSInteger *)remaining {
+    if (!view || *remaining <= 0) return NO;
+    BOOL found = NO;
+    for (UIView *sub in view.subviews) {
+        if (*remaining <= 0) break;
+        (*remaining)--;
+        NSString *cls = NSStringFromClass([sub class]);
+        if ([cls hasSuffix:@"_UITabBarPlatterView"] ||
+            [cls hasSuffix:@"_UITabBarItemPlatterView"]) continue;
+        if ([cls rangeOfString:@"Background"].location != NSNotFound) {
+            sub.hidden = hide;
+            found = YES;
+            continue;
+        }
+        if ([self hideTabBarBackgroundInView:sub hide:hide remaining:remaining]) found = YES;
+    }
+    return found;
+}
+
+/// Compact "(x,y,w,h)" for the PLATTER frame log lines.
+- (NSString *)platterShortFrame:(CGRect)frame {
+    return [NSString stringWithFormat:@"(%.0f,%.0f,%.0f,%.0f)",
+        frame.origin.x, frame.origin.y, frame.size.width, frame.size.height];
 }
 
 #pragma mark - Orientation (v10: portrait only)
@@ -3976,6 +4278,10 @@ static NSString *CodaShortClassName(Class cls) {
         // scroll direction (1s heartbeat offset — no new timer,
         // no setTabBarHidden, no tab switch).
         [strongSelf updatePlatterMinimize];
+        // v1.26 (twelfth pass): keep the shrunk tab bar frame in
+        // force while plugin-minimised — the system layout can
+        // reset it to full width; re-apply only when it drifted.
+        [strongSelf maintainPlatterFrames];
         // v10 heartbeat guards: orientation change (rotation),
         // the Safari bar staying in force, and a leaked bar row
         // in a non-Safari style being torn down.
