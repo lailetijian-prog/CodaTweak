@@ -2,7 +2,7 @@
 
 目标：官方 Coda（已在 0.1.6-beta1 和 0.1.6-beta3 上验证），最低 iOS 16.0；只认主程序可执行文件名 `CodaIOS`，不认 bundle ID 和版本号。不越狱：dylib 在打包时注入 IPA，安装时整个包重新签名（AltStore/SideStore）。
 
-## 状态（2026-12-10，v1.26 第四次重做，未发布）
+## 状态（2026-12-10，v1.26 第六次重做，未发布）
 
 - [x] 分析（`ANALYSIS.md`）——可行（带条件）。
 - [x] **地址验证（独立复核）**——所有 PlayerService 地址都用本地解析器从 Mach-O 符号表重新推导，并经反汇编确认。分析里有一处错误，已纠正（见下）。
@@ -54,7 +54,8 @@
 - [x] **v1.26 第二次重做已废弃（2026-12-10）**：从 v1.25 出发，前台 toggle + 手动轮询藏/显 tab 栏兜底。用户试了：两个问题还是没变，和 v1.25 表现一样——手动兜底改了收起的样子（整个藏掉，不是原生最小化），冷启动点胶囊的诊断（App 自己 guard 挡住）也是错的。
 - [x] **v1.26 第三次重做已废弃（2026-12-10）**：从 v1.25 出发，前台重接线 + 滚动视图身份跟踪 + 定位预算 300→3000 + 按位置触发，并加了诊断日志。用户试了：两个问题还是存在，并发来两张诊断日志截图（见“v1.26 第四次重做的 2 项修复”）——日志证明改值根本不会让 UIKit 重新发现滚动视图，冷启动点胶囊时 accessory 是 nil、定位器找不到、按位置触发也没触发。
 - [ ] **v1.26 第四次重做已废弃（2026-12-10）**：从 v1.25 出发，前台 appearance cycle + 两段式 reveal（0.12 秒异步重试）。用户试了：两个 bug 都还在，而且整体比 v1.25 更差。主聊天问了“具体哪里不如 v1.25”，等回答。第四版已 revert 回 v1.25（`f7f1a2c8`，tree = v1.25 状态）。
-- [ ] **v1.26 第五次重做（2026-12-10，从 v1.25 出发，等真机验证）**：只带回第四版里被证明有用的两样——诊断日志 + 宽松定位 tier；不带 appearance cycle、不带 0.12 秒异步重试（闪烁/吞点）。Safari 的根因已找到：点胶囊按到了探索 tab 按钮（见下节）。只发 dylib，不建 GitHub Release。
+- [x] **v1.26 第五次重做已交付并验证（2026-12-10，从 v1.25 出发）**：只带回第四版里被证明有用的两样——诊断日志 + 宽松定位 tier；不带 appearance cycle、不带 0.12 秒异步重试（闪烁/吞点）。Safari 的根因已找到：点胶囊按到了探索 tab 按钮（见下节）。用户试了：**Safari 和原始版本冷启动点播放器都能进待播的播放页了**，但滚动收缩切后台回来还是有问题（见“v1.26 第六次重做的修复”）。只发 dylib，不建 GitHub Release。
+- [ ] **v1.26 第六次重做（2026-12-10，从第五版出发，等真机验证）**：只修两处——滚动收缩切后台回来重接线（运行时枚举 + 调用 UIKit 的 minimize 更新方法），Safari 切后台回来点胶囊（待处理点按，心跳重试）。Safari 冷启动已修好，不动。只发 dylib，不建 GitHub Release。
 - [ ] 注入由用户自己做（不代劳）。
 
 ## v4 的 5 项修复（2026-12-09，用户试 v3 后反馈）
@@ -839,6 +840,69 @@ TAP async retry pos=0 locate=relaxed acc=0x10f838380 trig=1
 - 括号平衡：`{`/`}` 484/484，`(`/`)` 2085/2085，`[`/`]` 907/907；文件 5181 行（v1.25 是 4398 行，新增约 780 行，全是诊断日志、定位 tier、触发守卫和注释）。
 - 和 v1.25 的 diff 只有：诊断日志基础设施、宽松定位 tier + tab 栏容器排除、触发辅助函数（track-area、位置触发、按压日志、verify）、reveal 同步重写、routes 1/2/3/4 的按压日志和守卫、设置页诊断日志区、标题 `CodaTweak v1.26`、心跳定时器 CommonModes、前台通知去重、文件头和 README 的 v1.26 说明。
 - 滚动收缩的修法里没有 `setTabBarHidden`（全文件的调用都在 Safari 藏显/reveal 原有路径）；点胶囊的修法不调播放接口、不改播放状态；没有 `beginAppearanceTransition`、没有 `revealInFlight`、没有 0.12 秒异步重试。
+- 构建出的 dylib 二进制里有 `CodaTweak v1.26`、没有 `CodaTweak v1.25`。只发 dylib，不建 GitHub Release。
+
+## v1.26（第六次重做）的修复（2026-12-10，从第五版出发，等真机验证）
+
+底子：第五版 commit `35501b6`，不 revert——第五版的 Safari 冷启动修复是好的（用户已确认），要留着。版本号还是 v1.26，标题 `CodaTweak v1.26`。只发 dylib，不建 GitHub Release。
+
+### 证据（用户 09:47 的 verdict + 两张日志截图 + 录屏）
+
+**好消息：** Safari 和原始版本，第一次进软件点播放器都能进待播的播放页了。第五版把 Safari 冷启动点胶囊修好了——不要动这条路。
+
+**还剩的问题：** 滚动收缩切后台回来还是有问题。
+
+**滚动收缩日志截图（09:44，样式=scrollCollapse，sel=0 推荐页）：**
+
+```
+[+080.5s] FG notification received
+[+080.8s] HB tabs=0x11c6a0000 getter=2 sel=0 scroll=0x108c80000 offY=-122 tabBarY=829 tabBarH=83 hid=0
+[+081.8s] HB ... offY=104 tabBarY=829 tabBarH=83 hid=0
+[+082.8s] HB ... offY=220 tabBarY=829 tabBarH=83 hid=0
+[+083.8s] HB ... offY=230 tabBarY=829 tabBarH=83 hid=0
+```
+
+滚动偏移从 -122 滚到 230（滚了 350 多 pt），`tabBarY=829`、`tabBarH=83`、`hid=0` 全程没变——底栏一次都没缩。`getter=2` 全程是对的，控制器和滚动视图也没换。录屏也一样：推荐页往下滚，内容走了，底栏一直不缩。结论：值是对的，接线是断的。第五版 README 里的假设（fork 的 `.tabBarMinimizeBehavior` 是 SwiftUI 修饰符，靠重渲染路径重新注册滚动视图，插件命令式设值只改属性值）被这张图证实了。
+
+**Safari 日志截图（09:45，样式=safari，切后台回来后点胶囊）：**
+
+```
+[+000.1s] FG notification received
+[+003.1s] TAP capsule fired at (194,860) style=safari acc=0x0
+[+003.1s] POS uikit FAIL ... / POS manual FAIL ...
+[+003.1s] TAP reveal locate=NONE acc=0x0 (- 0x0 @y=0)
+[+003.1s] TAP all routes FAILED
+[+003.1s] DUMP ... UIKit._UITabBarContainerWrapperView (420x83 @y=829) hid=0 a=0.0 ctl=1
+[+003.1s] DUMP done walked=31 shown=10 tabBarHidden=1
+```
+
+这是切后台回来后点胶囊（不是冷启动）。dump 里只有 tab 栏容器（alpha 0.0），没有小播放器 accessory——切后台回来那一刻，accessory 根本不在层级里，或者还没渲染出来，所以所有定位都找不到。冷启动点胶囊已修好，这张是切后台回来后点胶囊失败。
+
+### 1. 滚动收缩：运行时枚举 + 调用 UIKit 的 minimize 更新方法（重接线）
+
+**修法：** 切后台回来时（WillEnterForeground，+0.5s 和 +2.0s 两档），只在滚动收缩 + 竖屏时，枚举 tab bar controller 自己的方法（运行时类链，一直到 UITabBarController），找出名字里含 "minimize" 的方法并记下来；其中无参数、void 返回、名字里还有 update/refresh/configure/setup/apply/reload/register/restore/reapply 任一词的那一个，直接调一次（`respondsToSelector:` 检查 + `@try/@catch`），调完再把值重设回 2。日志记两行：找到的方法列表（名字/参数个数/返回类型），以及调了哪一个、调用前后 getter 是多少。
+
+**为什么这样修：** 点 tab 能恢复，是因为选 tab 触发 SwiftUI 重渲染、修饰符重新注册滚动视图。插件命令式设值只改属性值，不走这条路。枚举 + 调 UIKit 自己的更新方法，就是从 UIKit 这一侧复现“重新注册”——不换 tab、不触发 appearance、不手动藏 tab 栏。
+
+**如果枚举不到可调的方法：** 日志里会写 `no callable method`，并列出所有含 minimize 的方法名（带参数个数和返回类型），下一版按这个列表挑一个调（比如带一个参数、传滚动视图的那种）。
+
+**不带回来的：** appearance cycle（第四版的，日志只证明它跑了，没证明它让收起恢复了）；手动藏/显 tab 栏的兜底（滚动收缩的样式是对的，不要动）；0.12 秒异步重试。
+
+### 2. Safari：切后台回来点胶囊——待处理点按（心跳重试）
+
+**修法：** 点胶囊全部失败时（所有 route 都 FAILED），如果是 Safari 样式，把这次点按“存起来”（点位 + 6 秒期限），记一行 `TAP pending set +6.0s`。1 秒心跳每跳一次就悄悄再试一次（走和正常点按同一条 route 链，冷启动那条路一行没动）：accessory 一出现就补上这次点按（记 `TAP pending OK via …`，照常 0.35 秒后 verify）；6 秒到期还没找到就丢掉（记 `TAP pending expired`）。切了样式或转了横屏，重试直接丢掉，不强行按。
+
+**这不是第四版的 0.12 秒异步重试：** 那个是每次点按都 0.12 秒后再试一次、恢复原生 UI（闪烁）、重试期间吞点。这个只在点按已经失败时才存、不用新定时器（走现有心跳）、不恢复原生 UI、不吞点。
+
+### 没动的东西
+
+除了上面两处，第五版的其他东西一行没动——Safari 冷启动点胶囊的四层修法（缓存/几何/宽松定位、25% 曲目点、tab 栏容器排除、track-area 守卫）、诊断日志、心跳四项、getter 改回检测、前台通知去重、bundle ID 门槛（认 `CodaIOS`）、双指长按、底部扫法、播放控制、横竖屏分流。
+
+### 自检
+
+- 括号平衡：`{`/`}` 509/509，`(`/`)` 1555/1555，`[`/`]` 946/946；文件 5404 行（第五版是 5195 行，新增约 209 行，全是重接线、待处理点按和注释）。
+- 和第五版 `35501b6` 的 diff 只有：前台重接线（枚举 + 调用）、待处理点按（route 链抽取 + 心跳重试）、README 的 v1.26 说明。
+- 滚动收缩的修法里没有 `setTabBarHidden`（全文件的调用都在 Safari 藏显/reveal 原有路径）；没有 `beginAppearanceTransition`；点胶囊的修法不调播放接口、不改播放状态；冷启动点按的 route 链只抽取、没改顺序和逻辑。
 - 构建出的 dylib 二进制里有 `CodaTweak v1.26`、没有 `CodaTweak v1.25`。只发 dylib，不建 GitHub Release。
 
 ## v2 的底部灰带问题（已确认，v3 已修掉）
