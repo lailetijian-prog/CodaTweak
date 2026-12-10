@@ -1562,6 +1562,8 @@ static NSString *CodaShortClassName(Class cls) {
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaDiagClearCell"];
     // v1.26 (thirteenth pass): the diagnostic-log on/off switch row.
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaDiagSwitchCell"];
+    // v1.26 (repo link): the plugin-repo link row at the very bottom.
+    [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaRepoLinkCell"];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -1590,25 +1592,34 @@ static NSString *CodaShortClassName(Class cls) {
 
 #pragma mark - Table
 
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 2; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 3; }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     // v1.26 (thirteenth pass): section 1 is now 4 rows — log text,
     // log switch, clear, copy to clipboard.
-    return section == 0 ? 1 : 4;
+    // v1.26 (repo link): section 2 is the repo link row, the very
+    // bottom of the panel.
+    if (section == 0) return 1;
+    if (section == 1) return 4;
+    return 1;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    return section == 0 ? @"底栏样式" : @"诊断日志";
+    if (section == 0) return @"底栏样式";
+    if (section == 1) return @"诊断日志";
+    return nil;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 0) {
         return @"Safari 风格：竖屏底栏收成小胶囊，左推荐、右音乐库，中间上划进探索，左右滑动切歌";
     }
-    // v1.26 (thirteenth pass): footer mentions the switch and the
-    // copy button, so the section explains itself.
-    return @"切后台回来、点胶囊后，打开这里截图发给开发者。关掉“诊断日志”就不再记新日志；“复制到剪贴板”把全部日志复制到剪贴板。";
+    if (section == 1) {
+        // v1.26 (thirteenth pass): footer mentions the switch and the
+        // copy button, so the section explains itself.
+        return @"切后台回来、点胶囊后，打开这里截图发给开发者。关掉“诊断日志”就不再记新日志；“复制到剪贴板”把全部日志复制到剪贴板。";
+    }
+    return nil;
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -1667,6 +1678,18 @@ static NSString *CodaShortClassName(Class cls) {
         cell.textLabel.textColor = [UIColor systemRedColor];
         return cell;
     }
+    if (indexPath.section == 2) {
+        // v1.26 (repo link): the plugin-repo link row, at the very
+        // bottom of the panel, below the diagnostic-log section.
+        // Same look as the copy/clear rows (centered, blue text);
+        // tapping opens the repo in Safari (see didSelectRow).
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaRepoLinkCell" forIndexPath:indexPath];
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        cell.textLabel.text = @"插件仓库：github.com/meizijiu-18/CodaTweak";
+        cell.textLabel.textAlignment = NSTextAlignmentCenter;
+        cell.textLabel.textColor = [UIColor systemBlueColor];
+        return cell;
+    }
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaStyleCell" forIndexPath:indexPath];
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
     if (!self.styleSegmentedControl) {
@@ -1703,6 +1726,13 @@ static NSString *CodaShortClassName(Class cls) {
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.section == 2 && indexPath.row == 0) {
+        // v1.26 (repo link): open the plugin repo in Safari. No
+        // in-app webview, no confirmation dialog, no long press.
+        NSURL *url = [NSURL URLWithString:@"https://github.com/meizijiu-18/CodaTweak"];
+        [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
+        return;
+    }
     if (indexPath.section == 1 && indexPath.row == 2) {
         CodaTweakManager *manager = [CodaTweakManager sharedManager];
         [manager.diagLogLines removeAllObjects];
