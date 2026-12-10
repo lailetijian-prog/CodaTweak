@@ -1422,8 +1422,9 @@ static NSString *CodaShortClassName(Class cls) {
 // changed, so the ring is not flooded.
 @property (nonatomic, strong) NSMutableArray<NSString *> *diagLogLines;
 // v1.26 (thirteenth pass): diagnostic-log switch (settings page).
-// YES by default. When NO, diagLog: records nothing new; the
-// existing lines stay until the user clears them.
+// NO by default (v1.26 release: default OFF). When NO, diagLog:
+// records nothing new; the existing lines stay until the user
+// clears them.
 @property (nonatomic, assign) BOOL diagLogEnabled;
 @property (nonatomic, assign) CFAbsoluteTime diagStartTime;
 @property (nonatomic, assign) CFAbsoluteTime lastForegroundReturnTime;
@@ -1782,10 +1783,12 @@ static NSString *CodaShortClassName(Class cls) {
         manager = [[CodaTweakManager alloc] init];
         manager.currentStyle = kStyleSafari;
         manager.diagLogLines = [NSMutableArray array];
-        // v1.26 (thirteenth pass): log switch, ON unless the user
-        // turned it off (persisted separately from the style).
+        // v1.26 (release): log switch, OFF unless the user turned
+        // it on (persisted separately from the style). A stored
+        // preference is respected; only the fresh-install default
+        // is OFF.
         id diagEnabled = [[NSUserDefaults standardUserDefaults] objectForKey:kDiagLogEnabledDefaultsKey];
-        manager.diagLogEnabled = diagEnabled ? [diagEnabled boolValue] : YES;
+        manager.diagLogEnabled = diagEnabled ? [diagEnabled boolValue] : NO;
         manager.diagStartTime = CFAbsoluteTimeGetCurrent();
         manager.lastDiagSelectedIndex = -1;
         manager.lastDiagGetter = -99;
