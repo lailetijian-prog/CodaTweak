@@ -1454,6 +1454,34 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, assign) CFAbsoluteTime platterSwitchUntil;
 @property (nonatomic, assign) NSInteger platterSwitchGeneration;
 @property (nonatomic, assign) BOOL platterNotFoundLogged;
+// v1.26 (eleventh pass): scroll-view tracking. The first-match
+// finder (mainScrollViewForSelectedTab) returns the FIRST
+// vertically scrollable scroll view in DFS order — but the tab
+// can hold several, and the first one is not necessarily the
+// list the user scrolls (12:57 log: tracked 0x10c480000, offY
+// frozen at -121 across two heartbeats while she scrolled, no
+// PLATTER line, no SCROLL DUMP — the down accumulator never
+// grew). So each heartbeat collects ALL vertically scrollable
+// candidates and follows the one that is actually moving:
+// trackedScrollView is the current pick (weak — a rebuild nils
+// it), trackedScrollFrozenTicks counts consecutive ticks with
+// the same offset, scrollCandidateLastOffY remembers every
+// candidate's last offset so a moving one can be spotted.
+// trackedScrollChanged + trackedScrollSwitchDelta let the
+// platter driver re-baseline on a switch and credit the
+// movement that proved the new view (otherwise the drag that
+// revealed it would be lost to the re-baseline).
+// fgScrollDumpDone makes the scroll dump fire once after a
+// foreground return even when offY never moves, so the next
+// screenshot shows which view the plugin is actually watching.
+@property (nonatomic, weak) UIScrollView *trackedScrollView;
+@property (nonatomic, assign) CGFloat trackedScrollLastOffY;
+@property (nonatomic, assign) NSInteger trackedScrollFrozenTicks;
+@property (nonatomic, assign) BOOL trackedScrollFrozenLogged;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSNumber *> *scrollCandidateLastOffY;
+@property (nonatomic, assign) BOOL trackedScrollChanged;
+@property (nonatomic, assign) CGFloat trackedScrollSwitchDelta;
+@property (nonatomic, assign) BOOL fgScrollDumpDone;
 @property (nonatomic, copy) NSString *currentStyle;
 @property (nonatomic, strong) NSTimer *nowPlayingTimer;
 @property (nonatomic, strong) NSTimer *installRetryTimer;
@@ -1518,6 +1546,13 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)installForegroundObserver;
 - (UIScrollView *)mainScrollViewForSelectedTab;
 - (UIScrollView *)mainScrollViewInView:(UIView *)view remaining:(NSInteger *)remaining;
+// v1.26 (eleventh pass): scroll-view candidate tracking.
+- (NSArray<UIScrollView *> *)scrollViewCandidatesForSelectedTab;
+- (void)collectScrollCandidatesInView:(UIView *)view remaining:(NSInteger *)remaining into:(NSMutableArray<UIScrollView *> *)out;
+- (UIScrollView *)pickTrackedScrollViewFromCandidates:(NSArray<UIScrollView *> *)candidates;
+- (UIScrollView *)trackedMainScrollViewWithCandidates:(NSArray<UIScrollView *> **)outCandidates;
+- (void)updateScrollCandidateHistory:(NSArray<UIScrollView *> *)candidates;
+- (void)diagLogScrollCandidates:(NSArray<UIScrollView *> *)candidates;
 - (BOOL)refreshTabBarController;
 - (void)scheduleNowPlayingVerify;
 - (UIView *)diagLocateAccessoryByRelaxedGeometryInView:(UIView *)container;
@@ -1968,6 +2003,18 @@ static NSString *CodaShortClassName(Class cls) {
         strongSelf.platterLastSelectedIndex = -1;
         strongSelf.platterStateKnown = NO;
         strongSelf.platterNotFoundLogged = NO;
+        // v1.26 (eleventh pass): reset the scroll-view tracker
+        // too — a background return can rebuild the hierarchy,
+        // so the next heartbeat re-picks the tracked view from
+        // scratch instead of trusting a pre-return pointer, and
+        // the forced scroll dump fires once for this return.
+        strongSelf.trackedScrollView = nil;
+        strongSelf.trackedScrollFrozenTicks = 0;
+        strongSelf.trackedScrollFrozenLogged = NO;
+        strongSelf.trackedScrollChanged = NO;
+        strongSelf.trackedScrollSwitchDelta = 0;
+        strongSelf.fgScrollDumpDone = NO;
+        [strongSelf.scrollCandidateLastOffY removeAllObjects];
         if ([[strongSelf readStyle] isEqualToString:kStyleScrollCollapse]) {
             [strongSelf diagLog:@"PLATTER armed after FG"];
         }
@@ -2036,6 +2083,182 @@ static NSString *CodaShortClassName(Class cls) {
         if (found) return found;
     }
     return nil;
+}
+
+/// v1.26 (eleventh pass): ALL vertically scrollable scroll views
+/// of the currently selected tab. The old first-match finder
+/// returns the first one in DFS order, which is not necessarily
+/// the list the user scrolls — after a background return the
+/// hierarchy can hold several (nested lists, rebuilt pages),
+/// and the first one can sit frozen at the top while the real
+/// list moves. Collect up to 12 candidates (bounded walk, 2000
+/// nodes); the tracker below picks the one that is actually
+/// moving. Unlike the old finder, this DOES descend into a
+/// scroll view that fails the test — the main list can be nested
+/// inside a non-scrollable container scroll view (the old
+/// `continue` skipped that whole subtree and missed it).
+/// Horizontal shelves are not descended into: their cells are
+/// not the page's main scroller.
+- (NSArray<UIScrollView *> *)scrollViewCandidatesForSelectedTab {
+    UITabBarController *tabs = self.tabBarController;
+    UIViewController *selected = tabs.selectedViewController;
+    if (!selected || !selected.view) return @[];
+    NSMutableArray<UIScrollView *> *out = [NSMutableArray array];
+    NSInteger remaining = 2000;
+    [self collectScrollCandidatesInView:selected.view remaining:&remaining into:out];
+    return out;
+}
+
+- (void)collectScrollCandidatesInView:(UIView *)view remaining:(NSInteger *)remaining into:(NSMutableArray<UIScrollView *> *)out {
+    if (!view || *remaining <= 0 || out.count >= 12) return;
+    for (UIView *sub in view.subviews) {
+        if (*remaining <= 0 || out.count >= 12) return;
+        (*remaining)--;
+        if ([sub isKindOfClass:[UIScrollView class]]) {
+            UIScrollView *sv = (UIScrollView *)sub;
+            BOOL vertical = (sv.window && sv.bounds.size.width > 0 && sv.bounds.size.height > 0 &&
+                             sv.contentSize.height > sv.bounds.size.height + 20.0);
+            if (vertical) [out addObject:sv];
+            // A horizontal shelf (wide content, no vertical
+            // overflow) is not descended into — its cells are
+            // not the page's main scroller. Anything else is
+            // descended into, so a main list nested inside a
+            // non-scrollable container is still found.
+            BOOL horizontalShelf = (sv.contentSize.width > sv.bounds.size.width + 20.0 &&
+                                    sv.contentSize.height <= sv.bounds.size.height + 20.0);
+            if (!horizontalShelf) {
+                [self collectScrollCandidatesInView:sub remaining:remaining into:out];
+            }
+            continue;
+        }
+        [self collectScrollCandidatesInView:sub remaining:remaining into:out];
+    }
+}
+
+/// Pick the tracked view from the candidates: the main list
+/// spans the tab width, nested scrollers don't — so prefer a
+/// full-width (≥80% of the tab bar width) candidate with the
+/// largest content; fall back to the largest content overall.
+- (UIScrollView *)pickTrackedScrollViewFromCandidates:(NSArray<UIScrollView *> *)candidates {
+    CGFloat tabWidth = self.tabBarController.tabBar.bounds.size.width;
+    UIScrollView *best = nil;
+    CGFloat bestContent = -1;
+    for (UIScrollView *sv in candidates) {
+        if (tabWidth > 0 && sv.bounds.size.width < tabWidth * 0.8) continue;
+        if (sv.contentSize.height > bestContent) { bestContent = sv.contentSize.height; best = sv; }
+    }
+    if (best) return best;
+    for (UIScrollView *sv in candidates) {
+        if (sv.contentSize.height > bestContent) { bestContent = sv.contentSize.height; best = sv; }
+    }
+    return best;
+}
+
+/// Per-heartbeat tracker (called from diagLogScrollHeartbeat,
+/// before the platter driver runs in the same tick). Re-scans
+/// the candidates every tick — never trusts a cached pointer:
+/// if the tracked view is gone (deallocated / rebuilt / tab
+/// changed) it re-picks and logs old -> new. If the tracked
+/// offset is frozen for 3 ticks, it looks for another candidate
+/// whose offset IS moving and switches to it, logging the
+/// switch; the movement that proved the new view is kept in
+/// trackedScrollSwitchDelta so the driver credits that drag
+/// instead of losing it to the re-baseline. If nothing is
+/// moving, it logs the freeze once per episode (never spams).
+/// Returns the tracked view (nil when the tab has no vertical
+/// scroller) and the candidate list via outCandidates.
+- (UIScrollView *)trackedMainScrollViewWithCandidates:(NSArray<UIScrollView *> **)outCandidates {
+    NSArray<UIScrollView *> *cands = [self scrollViewCandidatesForSelectedTab];
+    if (outCandidates) *outCandidates = cands;
+    self.trackedScrollChanged = NO;
+    self.trackedScrollSwitchDelta = 0;
+    UIScrollView *tracked = self.trackedScrollView;
+    if (!tracked || ![cands containsObject:tracked]) {
+        UIScrollView *pick = [self pickTrackedScrollViewFromCandidates:cands];
+        if (pick != tracked) {
+            [self diagLog:@"SCROLL track %p -> %p (%@)", tracked, pick,
+                tracked ? @"rebuilt/gone" : @"first pick"];
+            self.trackedScrollChanged = YES;
+        }
+        self.trackedScrollView = pick;
+        self.trackedScrollLastOffY = pick ? pick.contentOffset.y : 0;
+        self.trackedScrollFrozenTicks = 0;
+        self.trackedScrollFrozenLogged = NO;
+        tracked = pick;
+    }
+    if (!tracked) {
+        // Keep the per-candidate history fresh even with no
+        // tracked view, so a later pick can spot movement.
+        [self updateScrollCandidateHistory:cands];
+        return nil;
+    }
+    CGFloat offY = tracked.contentOffset.y;
+    if (fabs(offY - self.trackedScrollLastOffY) > 0.5) {
+        self.trackedScrollLastOffY = offY;
+        self.trackedScrollFrozenTicks = 0;
+        self.trackedScrollFrozenLogged = NO;
+    } else {
+        self.trackedScrollFrozenTicks++;
+        if (self.trackedScrollFrozenTicks >= 3) {
+            UIScrollView *moving = nil;
+            CGFloat movingDelta = 0;
+            for (UIScrollView *sv in cands) {
+                if (sv == tracked) continue;
+                NSNumber *prev = self.scrollCandidateLastOffY[@((NSUInteger)sv)];
+                if (!prev) continue;
+                CGFloat d = sv.contentOffset.y - prev.doubleValue;
+                if (fabs(d) > 0.5) { moving = sv; movingDelta = d; break; }
+            }
+            if (moving) {
+                [self diagLog:@"SCROLL switch to moving %p offY=%.0f (tracked %p frozen %ld ticks)",
+                    moving, moving.contentOffset.y, tracked, (long)self.trackedScrollFrozenTicks];
+                self.trackedScrollView = moving;
+                self.trackedScrollLastOffY = moving.contentOffset.y;
+                self.trackedScrollFrozenTicks = 0;
+                self.trackedScrollFrozenLogged = NO;
+                self.trackedScrollChanged = YES;
+                self.trackedScrollSwitchDelta = movingDelta;
+                tracked = moving;
+            } else if (!self.trackedScrollFrozenLogged) {
+                self.trackedScrollFrozenLogged = YES;
+                [self diagLog:@"SCROLL tracked %p frozen offY=%.0f (%ld ticks, no moving candidate)",
+                    tracked, offY, (long)self.trackedScrollFrozenTicks];
+            }
+        }
+    }
+    [self updateScrollCandidateHistory:cands];
+    return tracked;
+}
+
+/// Remember every candidate's current offset, pruning entries
+/// for views that left the hierarchy (keeps the dict small
+/// across rebuilds). Read by the tracker above to spot which
+/// candidate is actually moving.
+- (void)updateScrollCandidateHistory:(NSArray<UIScrollView *> *)cands {
+    if (!self.scrollCandidateLastOffY) self.scrollCandidateLastOffY = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSNumber *, NSNumber *> *next = [NSMutableDictionary dictionary];
+    for (UIScrollView *sv in cands) {
+        next[@((NSUInteger)sv)] = @(sv.contentOffset.y);
+    }
+    self.scrollCandidateLastOffY = next;
+}
+
+/// Log the candidate list (max 5 lines) inside a scroll dump,
+/// so the next screenshot shows every vertical scroller the
+/// plugin can see — pointer, size, offset, content height.
+/// This is the evidence that tells a wrong pick apart from a
+/// missing list.
+- (void)diagLogScrollCandidates:(NSArray<UIScrollView *> *)candidates {
+    NSInteger shown = 0;
+    for (UIScrollView *sv in candidates) {
+        if (shown >= 5) break;
+        [self diagLog:@"SCROLL cand %p %.0fx%.0f offY=%.0f contentH=%.0f%@",
+            sv, sv.bounds.size.width, sv.bounds.size.height,
+            sv.contentOffset.y, sv.contentSize.height,
+            (sv == self.trackedScrollView) ? @" <= tracked" : @""];
+        shown++;
+    }
+    if (candidates.count == 0) [self diagLog:@"SCROLL cand none"];
 }
 
 /// Re-find the tab bar controller from the key window and accept
@@ -2230,6 +2453,14 @@ static NSString *CodaShortClassName(Class cls) {
 /// the collapse itself is still the native minimise, exactly as
 /// in v1.25 (the ninth pass switches the platters in
 /// updatePlatterMinimize, a separate method below).
+/// v1.26 (eleventh pass): the scroll view is picked by the
+/// candidate tracker (trackedMainScrollViewWithCandidates), not
+/// the old first-match finder — the tab can hold several
+/// vertical scrollers and the first one is not necessarily the
+/// list the user scrolls. Within 10s after a foreground return
+/// the dump also fires once even when the offset never moves,
+/// and the dump lists the candidates, so the next screenshot
+/// shows which view the plugin is watching.
 - (void)diagLogScrollHeartbeat {
     if (![NSThread isMainThread]) return;
     if (!self.enabled) return;
@@ -2242,7 +2473,12 @@ static NSString *CodaShortClassName(Class cls) {
     UITabBarController *tabs = self.tabBarController;
     NSInteger getter = CodaGetTabBarMinimizeBehavior(tabs);
     NSInteger selected = tabs.selectedIndex;
-    UIScrollView *scroll = [self mainScrollViewForSelectedTab];
+    UIScrollView *scroll = nil;
+    NSArray<UIScrollView *> *scrollCandidates = nil;
+    // v1.26 (eleventh pass): the tracked view from the candidate
+    // tracker — never the old first-match finder, which can
+    // return a frozen view the user is not scrolling.
+    scroll = [self trackedMainScrollViewWithCandidates:&scrollCandidates];
     NSUInteger scrollAddr = (NSUInteger)scroll;
     NSUInteger tabsAddr = (NSUInteger)tabs;
     CGRect tabBarFrame = tabs.tabBar.frame;
@@ -2281,14 +2517,23 @@ static NSString *CodaShortClassName(Class cls) {
     // the cooldown is 1s (not 3s), so a fast scroll logs several
     // dumps and the ghosting moment is visible instead of
     // scrolling out of the 40-line window.
+    // v1.26 (eleventh pass): within 10s after a foreground
+    // return, dump ONCE even when the offset never moves — the
+    // 12:57 log had no dump at all (offY frozen at -121), so the
+    // next screenshot could not show which view the plugin was
+    // watching. The candidate lines inside the dump are that
+    // evidence.
+    BOOL forceAfterFG = (inFgWindow && !self.fgScrollDumpDone);
     BOOL cooldownOk = (CFAbsoluteTimeGetCurrent() - self.lastScrollDumpTime) > (inFgWindow ? 1.0 : 3.0);
-    if (scroll && (tabChanged || offsetMoved) && cooldownOk) {
+    if (scroll && (tabChanged || offsetMoved || forceAfterFG) && cooldownOk) {
         [self diagLog:@"SCROLL DUMP offY=%.0f sel=%ld (ghost check)", offY, (long)selected];
+        [self diagLogScrollCandidates:scrollCandidates];
         [self diagLogBottomZoneDump];
         self.lastScrollDumpTime = CFAbsoluteTimeGetCurrent();
         self.lastScrollDumpOffY = offY;
         self.scrollDumpOffYKnown = YES;
         self.lastScrollDumpSel = selected;
+        self.fgScrollDumpDone = YES;
     }
 }
 
@@ -2469,12 +2714,27 @@ static NSString *CodaShortClassName(Class cls) {
     if (![style isEqualToString:kStyleScrollCollapse]) return;
     if (![self isPortraitInterface]) return;
     if (!self.platterWiringBroken) return;
-    UIScrollView *scroll = [self mainScrollViewForSelectedTab];
+    // v1.26 (eleventh pass): use the heartbeat's tracked view
+    // (picked by the candidate tracker in the same tick) — never
+    // the old first-match finder, which can return a frozen view
+    // the user is not scrolling. If the tracker switched views
+    // this tick, re-baseline AND credit the movement that proved
+    // the new view, so the drag that revealed it still counts
+    // toward the 24pt instead of being lost to the re-baseline.
+    UIScrollView *scroll = self.trackedScrollView ?: [self mainScrollViewForSelectedTab];
     if (!scroll) return;
     CGFloat offY = scroll.contentOffset.y;
-    if (!self.platterLastOffYKnown) {
+    if (self.trackedScrollChanged || !self.platterLastOffYKnown) {
         self.platterLastOffY = offY;
         self.platterLastOffYKnown = YES;
+        self.trackedScrollChanged = NO;
+        if (self.trackedScrollSwitchDelta > 0) {
+            self.platterDownAccum += self.trackedScrollSwitchDelta;
+            self.trackedScrollSwitchDelta = 0;
+            if (self.platterDownAccum >= 24.0) {
+                [self applyPlatterStateMinimized:YES offY:offY reason:@"down"];
+            }
+        }
         return; // baseline tick — record, don't switch yet
     }
     CGFloat delta = offY - self.platterLastOffY;
@@ -3723,6 +3983,17 @@ static NSString *CodaShortClassName(Class cls) {
         [strongSelf maintainSafariBar];
         [strongSelf removeLeakedPluginBarIfNeeded];
     }];
+    // v1.26 (eleventh pass): this 1s timer must ALSO fire while
+    // the user is dragging. scheduledTimer puts it in the DEFAULT
+    // mode only, so during a drag (the run loop is in tracking
+    // mode) neither the heartbeat nor the platter driver runs —
+    // the plugin never sees the scroll at all. This file's own
+    // v6 note diagnosed the same failure for the old 0.1s timer
+    // ("never fired while the user was dragging ... a slow drag
+    // never hid the tab bar"); the CommonModes change was lost
+    // in a later revert to v1.25. Same timer, same 1s interval —
+    // it just also fires in tracking mode.
+    [[NSRunLoop mainRunLoop] addTimer:self.settingsEntryTimer forMode:NSRunLoopCommonModes];
 }
 
 /// v15 nav-bar fallback (see refreshSettingsEntryButton): the
