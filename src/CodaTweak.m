@@ -1601,7 +1601,7 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)savePlatterFullFramesWithMinis:(NSArray<UIView *> *)minis;
 - (void)setPlatterFramesMinimized:(BOOL)minimized minis:(NSArray<UIView *> *)minis logPrefix:(NSString *)logPrefix;
 - (void)maintainPlatterFrames;
-- (void)hideTabBarBackgroundView:(BOOL)hide;
+- (BOOL)hideTabBarBackgroundView:(BOOL)hide;
 - (BOOL)hideTabBarBackgroundInView:(UIView *)view hide:(BOOL)hide remaining:(NSInteger *)remaining;
 - (NSString *)platterShortFrame:(CGRect)frame;
 
