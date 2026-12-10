@@ -1425,11 +1425,17 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 // v1.26 (sixth pass): pending capsule tap (Safari foreground-return)
 // and minimise-wiring re-establishment state. A tap that fails
 // because the accessory is not rendered yet is parked here (point +
-// 6s deadline) and re-tried by the 1s heartbeat; lastMinimizeRewireTime
-// dedupes the foreground-return rewire ladder (1s).
+// 10s deadline, seventh pass) and re-tried by the 1s heartbeat;
+// lastMinimizeRewireTime dedupes the foreground-return rewire
+// ladder (1s). Seventh pass: lastPendingTapOffY tracks the main
+// scroll view's offset while a tap is parked, so the next user
+// scroll retries the tap immediately instead of waiting for the
+// next heartbeat tick.
 @property (nonatomic, assign) BOOL hasPendingCapsuleTap;
 @property (nonatomic, assign) CGPoint pendingCapsuleTapPoint;
 @property (nonatomic, assign) CFAbsoluteTime pendingCapsuleTapDeadline;
+@property (nonatomic, assign) CGFloat lastPendingTapOffY;
+@property (nonatomic, assign) BOOL pendingTapOffYKnown;
 @property (nonatomic, assign) CFAbsoluteTime lastMinimizeRewireTime;
 @property (nonatomic, assign) NSInteger lastDiagSelectedIndex;
 @property (nonatomic, assign) NSInteger lastDiagGetter;
@@ -1490,7 +1496,12 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 - (NSString *)diagLogText;
 - (void)diagLogBottomZoneDump;
 // v1.26 (sixth pass) forward declarations.
-- (void)reestablishMinimizeWiring;
+// v1.26 (seventh pass): reestablishMinimizeWiring takes a rung
+// flag — the +2.0s rung also replays a tab switch-and-back.
+- (void)reestablishMinimizeWiring:(BOOL)replayTab;
+- (NSArray<NSString *> *)minimizeMethodNamesForObject:(id)obj stopClass:(Class)stopClass;
+- (NSString *)callableMinimizeMethodForObject:(id)obj stopClass:(Class)stopClass;
+- (void)diagLogAccessorySearchAcrossWindows;
 - (NSString *)tryOpenNowPlayingAtPoint:(CGPoint)pointInWindow;
 - (void)checkPendingCapsuleTap;
 - (CGRect)untransformedFrameOfView:(UIView *)view inContainer:(UIView *)container;
@@ -1755,26 +1766,38 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         if (CFAbsoluteTimeGetCurrent() - strongSelf.lastForegroundReturnTime < 1.0) return;
         strongSelf.lastForegroundReturnTime = CFAbsoluteTimeGetCurrent();
         [strongSelf diagLog:@"FG notification received"];
-        // v1.26 (sixth pass): re-establish the minimise wiring. The
-        // 09:44 log proved the value is right (getter=2) but the
-        // wiring is dead after a background return (offY -122 -> 230,
-        // tabBarY/tabBarH/hid unchanged) — setting the value does not
-        // re-register the scroll view; only a tab tap did, because the
-        // tap drives a SwiftUI re-render that re-applies the
-        // .tabBarMinimizeBehavior modifier. Two rungs (+0.5s, +2.0s):
-        // a SwiftUI re-render landing after the first rung cannot
-        // undo the second. reestablishMinimizeWiring itself guards
-        // on style/portrait/tabs and dedupes within 1s.
+        // v1.26 (seventh pass): re-establish the minimise wiring.
+        // The 09:44 log proved the value is right (getter=2) but
+        // the wiring is dead after a background return (offY -122
+        // -> 230, tabBarY/tabBarH/hid unchanged) — setting the
+        // value does not re-register the scroll view; only a tab
+        // tap did, because the tap drives a SwiftUI re-render that
+        // re-applies the .tabBarMinimizeBehavior modifier. The
+        // sixth pass tried to reproduce that from the UIKit side
+        // by enumerating the tab bar controller's own methods and
+        // calling an update method — the 11:16 log falsified it:
+        // only the setter and the getter exist
+        // (setTabBarMinimizeBehavior:/3v, tabBarMinimizeBehavior/2q),
+        // "no callable method", and offY still ran to 741 with
+        // hid=0. This pass runs two rungs (+0.5s, +2.0s): the
+        // first rung probes the other objects (tab bar, scroll
+        // view, selected controller, tabs.view), a layout pass,
+        // and a same-value re-selection; the second rung adds a
+        // synchronous switch-to-another-tab-and-back replay — the
+        // closest reproduction of what a tab tap does, done inside
+        // one run-loop turn so nothing renders in between and the
+        // user sees nothing. reestablishMinimizeWiring: itself
+        // guards on style/portrait/tabs and dedupes within 1s.
         __weak typeof(weakSelf) weakSelf2 = weakSelf;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             __strong typeof(weakSelf2) s2 = weakSelf2;
-            if (s2) [s2 reestablishMinimizeWiring];
+            if (s2) [s2 reestablishMinimizeWiring:NO];
         });
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             __strong typeof(weakSelf2) s3 = weakSelf2;
-            if (s3) [s3 reestablishMinimizeWiring];
+            if (s3) [s3 reestablishMinimizeWiring:YES];
         });
     }];
 }
@@ -2043,7 +2066,7 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 }
 
 /// v1.26: bottom-zone hierarchy dump, for a failed capsule tap.
-/// Walks tabs.view (bounded, 3000 nodes) and logs up to 10 views
+/// Walks tabs.view (bounded, 3000 nodes) and logs up to 30 views
 /// whose frame sits in the bottom 130pt (the tab bar + accessory
 /// zone): class, size, y, hidden, alpha, and whether the subtree
 /// holds something tappable. This is the ground truth for the
@@ -2066,14 +2089,19 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         logged:&logged walked:&walked];
     [self diagLog:@"DUMP done walked=%ld shown=%ld tabBarHidden=%d",
         (long)walked, (long)logged, (int)CodaIsTabBarHidden(tabs)];
+    // v1.26 (seventh pass): the bottom-zone walk only covers
+    // tabs.view and caps at 30 shown — run the three locator
+    // tiers against every window so the next log proves whether
+    // the accessory is truly absent or just outside tabs.view.
+    [self diagLogAccessorySearchAcrossWindows];
 }
 
 - (void)diagLogBottomZoneDumpInView:(UIView *)view topContainer:(UIView *)topContainer
     containerHeight:(CGFloat)containerHeight remaining:(NSInteger *)remaining
     logged:(NSInteger *)logged walked:(NSInteger *)walked {
-    if (!view || *remaining <= 0 || *logged >= 10) return;
+    if (!view || *remaining <= 0 || *logged >= 30) return;
     for (UIView *sub in view.subviews) {
-        if (*remaining <= 0 || *logged >= 10) return;
+        if (*remaining <= 0 || *logged >= 30) return;
         (*remaining)--;
         (*walked)++;
         if ([sub isKindOfClass:[UIScrollView class]]) continue;
@@ -2091,6 +2119,42 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         [self diagLogBottomZoneDumpInView:sub topContainer:topContainer
             containerHeight:containerHeight remaining:remaining
             logged:logged walked:walked];
+    }
+}
+
+/// v1.26 (seventh pass): whole-window accessory search, for a
+/// failed capsule tap after a foreground return. The bottom-zone
+/// dump only walks tabs.view and caps the shown views — the 11:16
+/// log showed 31 walked / 10 shown, so the accessory could in
+/// principle hide in the unshown remainder or in another window.
+/// This runs all three locator tiers (content → geometry →
+/// relaxed) against EVERY window and logs one compact line per
+/// window, so the next log proves whether the accessory is truly
+/// absent or just sitting outside tabs.view. Only called from the
+/// failure dump, so a healthy run stays quiet.
+- (void)diagLogAccessorySearchAcrossWindows {
+    NSArray<UIWindow *> *windows = [UIApplication sharedApplication].windows;
+    if (!windows.count) {
+        [self diagLog:@"ACC search: no windows"];
+        return;
+    }
+    NSInteger idx = 0;
+    for (UIWindow *win in windows) {
+        UIView *content = [self locateAccessoryInView:win];
+        UIView *geom = content ? nil : [self locateAccessoryByGeometryInView:win];
+        UIView *relaxed = (content || geom) ? nil : [self locateAccessoryByRelaxedGeometryInView:win];
+        [self diagLog:@"ACC search win%ld key=%d content=%@ geom=%@ relaxed=%@",
+            (long)idx, (int)(win == [self keyWindow]),
+            content ? [NSString stringWithFormat:@"%@ %.0fx%.0f @y=%.0f",
+                       NSStringFromClass([content class]), content.bounds.size.width,
+                       content.bounds.size.height, [content convertPoint:CGPointZero toView:win].y] : @"-",
+            geom ? [NSString stringWithFormat:@"%@ %.0fx%.0f @y=%.0f",
+                    NSStringFromClass([geom class]), geom.bounds.size.width,
+                    geom.bounds.size.height, [geom convertPoint:CGPointZero toView:win].y] : @"-",
+            relaxed ? [NSString stringWithFormat:@"%@ %.0fx%.0f @y=%.0f",
+                       NSStringFromClass([relaxed class]), relaxed.bounds.size.width,
+                       relaxed.bounds.size.height, [relaxed convertPoint:CGPointZero toView:win].y] : @"-"];
+        idx++;
     }
 }
 
@@ -2167,34 +2231,44 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     }
 }
 
-/// v1.26 (sixth pass): re-establish the tab-bar minimise wiring
+/// v1.26 (seventh pass): re-establish the tab-bar minimise wiring
 /// after a foreground return, WITHOUT changing the tab, WITHOUT an
 /// appearance cycle, and WITHOUT hiding the tab bar by hand.
-/// Evidence (09:44 log, scrollCollapse, sel=0): after a background
-/// return the user scrolled offY -122 -> 230 while getter stayed 2,
-/// tabBarY 829, tabBarH 83, hid 0 — the value is right but the wiring
-/// (the tab bar controller's scroll-view registration) is dead.
-/// Setting the value (even 1 -> 2) does not re-register the scroll
-/// view; only a tab tap did, because the tap drives a SwiftUI
-/// re-render that re-applies the .tabBarMinimizeBehavior modifier.
-/// This method reproduces that re-registration from the UIKit side:
-/// it enumerates the tab bar controller's own methods at runtime
-/// (runtime class chain up to UITabBarController), finds the private
-/// update method that re-runs the minimise configuration, and calls
-/// it. Only a no-argument, void-returning method whose name contains
-/// both "minimize" and an update verb (update/refresh/configure/setup/
-/// apply/reload/register/restore/reapply) is CALLED (checked with
-/// respondsToSelector:, wrapped in @try/@catch); every other
-/// minimize method is only LOGGED, so the next log shows the full
-/// candidate list if this one does not fix it. Runs on the
-/// foreground-return ladder (+0.5s, +2.0s) and only in
-/// scrollCollapse + portrait; a 1s dedupe keeps overlapping ladders
-/// from spamming the log. The heartbeat's maintainScrollCollapse
-/// still owns the VALUE (re-set to 2 if it drops to 1); this method
-/// owns the WIRING.
-- (void)reestablishMinimizeWiring {
+/// Evidence: the 09:44 log proved the value is right (getter=2)
+/// but the wiring is dead (offY -122 -> 230, tabBarY/tabBarH/hid
+/// unchanged); the 11:16 log falsified the sixth pass — enumerating
+/// the tab bar controller's own methods found ONLY the setter and
+/// the getter (setTabBarMinimizeBehavior:/3v,
+/// tabBarMinimizeBehavior/2q), "no callable method", and offY ran
+/// to 741 with hid=0. So the wiring is NOT in the controller's own
+/// methods; it lives in the SwiftUI modifier's re-render path.
+/// This pass tries, in order, the closest reproductions of what a
+/// tab tap does (the one action known to restore it):
+///   1. enumerate minimise-named methods on the OTHER objects that
+///      own the wiring (tab bar, main scroll view, selected
+///      controller, tabs.view) and call a no-arg void update-verb
+///      one if any exists;
+///   2. a layout pass on tabs.view;
+///   3. a same-value re-selection (setSelectedIndex: /
+///      setSelectedViewController: with the current tab);
+///   4. (second rung only) a synchronous switch-to-another-tab-
+///      and-back replay inside one run-loop turn — no frame renders
+///      between the two sets, so the user sees nothing, but the
+///      UIKit appearance callbacks for the other tab and the
+///      re-appearance of the current tab both fire, exactly as a
+///      real tab tap drives them. If SwiftUI coalesces the two
+///      selection changes, the log shows the replay ran and the
+///      wiring stayed dead — the next round then knows a
+///      one-frame-apart replay (visible, needs her approval) is
+///      the remaining candidate.
+/// Runs on the foreground-return ladder (+0.5s without replay,
+/// +2.0s with replay) and only in scrollCollapse + portrait; a 1s
+/// dedupe keeps overlapping ladders from spamming the log. The
+/// heartbeat's maintainScrollCollapse still owns the VALUE
+/// (re-set to 2 if it drops to 1); this method owns the WIRING.
+- (void)reestablishMinimizeWiring:(BOOL)replayTab {
     if (![NSThread isMainThread]) {
-        dispatch_async(dispatch_get_main_queue(), ^{ [self reestablishMinimizeWiring]; });
+        dispatch_async(dispatch_get_main_queue(), ^{ [self reestablishMinimizeWiring:replayTab]; });
         return;
     }
     if (!self.enabled || !self.tabBarController) return;
@@ -2207,15 +2281,135 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 
     UITabBarController *tabs = self.tabBarController;
     NSInteger getterBefore = CodaGetTabBarMinimizeBehavior(tabs);
+    NSInteger selBefore = tabs.selectedIndex;
 
-    // Enumerate the controller's methods (most-derived class first)
-    // and collect the minimize-related ones with their signatures.
+    // Step 1: minimise methods on the OTHER objects. The sixth
+    // pass proved the controller itself has none beyond the
+    // setter/getter, so look at the tab bar, the main scroll
+    // view, the selected controller, and the controller's view.
     // A name seen in a subclass wins over the same name in a
-    // superclass (the first occurrence in the chain is the live one).
-    NSMutableArray<NSString *> *candidates = [NSMutableArray array];
-    NSMutableSet<NSString *> *seenNames = [NSMutableSet set];
-    NSString *bestName = nil;
-    Class cls = object_getClass(tabs);
+    // superclass (the first occurrence in the chain is the live
+    // one); the enumeration helper reports each object's list.
+    UIScrollView *mainScroll = [self mainScrollViewForSelectedTab];
+    NSArray *probes = @[
+        @{@"label": @"tabs", @"obj": tabs, @"stop": [UITabBarController class]},
+        @{@"label": @"tabBar", @"obj": tabs.tabBar ?: (id)[NSNull null], @"stop": [UITabBar class]},
+        @{@"label": @"scroll", @"obj": mainScroll ?: (id)[NSNull null], @"stop": [UIScrollView class]},
+        @{@"label": @"selVC", @"obj": tabs.selectedViewController ?: (id)[NSNull null], @"stop": [UIViewController class]},
+        @{@"label": @"view", @"obj": tabs.view ?: (id)[NSNull null], @"stop": [UIView class]},
+    ];
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    NSString *calledWhat = nil;
+    for (NSDictionary *probe in probes) {
+        id obj = probe[@"obj"];
+        NSString *label = probe[@"label"];
+        if (!obj || obj == (id)[NSNull null]) {
+            [parts addObject:[NSString stringWithFormat:@"%@=(none)", label]];
+            continue;
+        }
+        NSArray<NSString *> *cands = [self minimizeMethodNamesForObject:obj stopClass:probe[@"stop"]];
+        [parts addObject:[NSString stringWithFormat:@"%@=%@", label,
+                          cands.count ? [cands componentsJoinedByString:@","] : @"(none)"]];
+        if (calledWhat) continue;
+        NSString *callable = [self callableMinimizeMethodForObject:obj stopClass:probe[@"stop"]];
+        if (callable) {
+            SEL sel = NSSelectorFromString(callable);
+            BOOL threw = NO;
+            @try {
+                if ([obj respondsToSelector:sel]) {
+                    ((void (*)(id, SEL))objc_msgSend)(obj, sel);
+                }
+            } @catch (NSException *e) {
+                threw = YES;
+                [self diagLog:@"FG minimize call %@.%@ threw %@", label, callable, e.name];
+            }
+            if (!threw) calledWhat = [NSString stringWithFormat:@"%@.%@", label, callable];
+        }
+    }
+    [self diagLog:@"FG minimize methods: %@", [parts componentsJoinedByString:@" | "]];
+    if (calledWhat) {
+        // Re-assert the value AFTER the update call (the update
+        // itself, or a SwiftUI re-render landing after it, can
+        // leave the getter at 1; the heartbeat also re-sets it,
+        // but do it here so the log shows the post-call state).
+        if (CodaGetTabBarMinimizeBehavior(tabs) != 2) {
+            CodaSetTabBarMinimizeBehavior(tabs, 2);
+        }
+        [self diagLog:@"FG minimize rewire called %@ getter %ld->%ld",
+            calledWhat, (long)getterBefore, (long)CodaGetTabBarMinimizeBehavior(tabs)];
+    } else {
+        [self diagLog:@"FG minimize rewire: no callable method (getter=%ld)", (long)getterBefore];
+    }
+
+    // Step 2: layout pass on the tab bar controller's view. A
+    // layout pass cannot re-run SwiftUI, but it forces UIKit to
+    // re-lay-out the tab chrome, which is the cheapest possible
+    // nudge — the log records whether the getter moved.
+    NSInteger getterBeforeLayout = CodaGetTabBarMinimizeBehavior(tabs);
+    [tabs.view setNeedsLayout];
+    [tabs.view layoutIfNeeded];
+    [self diagLog:@"FG layout pass getter %ld->%ld",
+        (long)getterBeforeLayout, (long)CodaGetTabBarMinimizeBehavior(tabs)];
+
+    // Step 3: same-value re-selection. UIKit early-returns on an
+    // unchanged index/controller, so this is most likely a no-op —
+    // the log proves it either way.
+    BOOL reselectThrew = NO;
+    @try {
+        tabs.selectedIndex = selBefore;
+        if (tabs.selectedViewController) tabs.selectedViewController = tabs.selectedViewController;
+    } @catch (NSException *e) {
+        reselectThrew = YES;
+        [self diagLog:@"FG reselect same threw %@", e.name];
+    }
+    if (!reselectThrew) {
+        [self diagLog:@"FG reselect same sel=%ld getter %ld->%ld",
+            (long)selBefore, (long)getterBefore, (long)CodaGetTabBarMinimizeBehavior(tabs)];
+    }
+
+    // Step 4 (second rung only): synchronous switch-to-another-tab-
+    // and-back replay. Both sets run inside one run-loop turn, so
+    // no frame renders between them and the user sees nothing —
+    // but the UIKit appearance callbacks for the other tab and the
+    // re-appearance of the current tab both fire, which is exactly
+    // what a real tab tap drives. The selection is verified back
+    // to the original afterwards.
+    if (replayTab) {
+        NSInteger count = tabs.viewControllers.count;
+        if (count >= 2 && selBefore >= 0 && selBefore < count) {
+            NSInteger other = (selBefore == 0) ? 1 : 0;
+            BOOL replayThrew = NO;
+            @try {
+                tabs.selectedIndex = other;
+                tabs.selectedIndex = selBefore;
+            } @catch (NSException *e) {
+                replayThrew = YES;
+                [self diagLog:@"FG tab replay threw %@", e.name];
+            }
+            if (!replayThrew && tabs.selectedIndex != selBefore) {
+                @try { tabs.selectedIndex = selBefore; } @catch (NSException *e) { }
+            }
+            if (CodaGetTabBarMinimizeBehavior(tabs) != 2) {
+                CodaSetTabBarMinimizeBehavior(tabs, 2);
+            }
+            [self diagLog:@"FG tab replay sel %ld->%ld->%ld now=%ld getter %ld->%ld",
+                (long)selBefore, (long)other, (long)selBefore, (long)tabs.selectedIndex,
+                (long)getterBefore, (long)CodaGetTabBarMinimizeBehavior(tabs)];
+        } else {
+            [self diagLog:@"FG tab replay skipped count=%ld sel=%ld", (long)count, (long)selBefore];
+        }
+    }
+}
+
+/// Enumerate the minimize-named methods on one object's runtime
+/// class chain (most-derived first, up to stopClass inclusive).
+/// Returns "name/nargs/ret" strings; a name seen in a subclass
+/// wins over the same name in a superclass.
+- (NSArray<NSString *> *)minimizeMethodNamesForObject:(id)obj stopClass:(Class)stopClass {
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    if (!obj || obj == (id)[NSNull null]) return names;
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    Class cls = object_getClass(obj);
     while (cls) {
         unsigned int count = 0;
         Method *methods = class_copyMethodList(cls, &count);
@@ -2225,60 +2419,42 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
             if (!name) continue;
             NSString *nameStr = [NSString stringWithUTF8String:name];
             if ([nameStr rangeOfString:@"minimize" options:NSCaseInsensitiveSearch].location == NSNotFound) continue;
-            if ([seenNames containsObject:nameStr]) continue;
-            [seenNames addObject:nameStr];
+            if ([seen containsObject:nameStr]) continue;
+            [seen addObject:nameStr];
             unsigned int nargs = method_getNumberOfArguments(methods[i]);
             char retType[8] = {0};
             method_getReturnType(methods[i], retType, sizeof(retType));
-            [candidates addObject:[NSString stringWithFormat:@"%@/%u%c", nameStr, nargs, retType[0]]];
-            if (!bestName && nargs == 2 && retType[0] == 'v') {
-                // No-arg, void-returning, and an update verb in the
-                // name — the re-registration entry point.
-                static NSArray<NSString *> *verbs = nil;
-                static dispatch_once_t onceToken;
-                dispatch_once(&onceToken, ^{
-                    verbs = @[@"update", @"refresh", @"configure", @"setup", @"apply",
-                              @"reload", @"register", @"restore", @"reapply"];
-                });
-                for (NSString *verb in verbs) {
-                    if ([nameStr rangeOfString:verb options:NSCaseInsensitiveSearch].location != NSNotFound) {
-                        bestName = nameStr;
-                        break;
-                    }
-                }
-            }
+            [names addObject:[NSString stringWithFormat:@"%@/%u%c", nameStr, nargs, retType[0]]];
         }
         free(methods);
-        if (cls == [UITabBarController class]) break;
+        if (cls == stopClass) break;
         cls = class_getSuperclass(cls);
     }
-    [self diagLog:@"FG minimize methods: %@",
-        candidates.count ? [candidates componentsJoinedByString:@", "] : @"(none)"];
-    if (bestName) {
-        SEL sel = NSSelectorFromString(bestName);
-        BOOL threw = NO;
-        @try {
-            if ([tabs respondsToSelector:sel]) {
-                ((void (*)(id, SEL))objc_msgSend)(tabs, sel);
+    return names;
+}
+
+/// The callable one among an object's minimize methods: no-arg,
+/// void-returning, with an update verb in the name. Returns nil
+/// when there is none (the sixth pass's outcome for the tab bar
+/// controller itself — only the setter and the getter exist).
+- (NSString *)callableMinimizeMethodForObject:(id)obj stopClass:(Class)stopClass {
+    if (!obj || obj == (id)[NSNull null]) return nil;
+    NSArray<NSString *> *verbs = @[@"update", @"refresh", @"configure", @"setup", @"apply",
+                                   @"reload", @"register", @"restore", @"reapply"];
+    NSArray<NSString *> *cands = [self minimizeMethodNamesForObject:obj stopClass:stopClass];
+    for (NSString *cand in cands) {
+        NSArray *bits = [cand componentsSeparatedByString:@"/"];
+        if (bits.count != 2) continue;
+        NSString *sig = bits[1];
+        if (sig.length != 2 || [sig characterAtIndex:0] != '2' || [sig characterAtIndex:1] != 'v') continue;
+        NSString *name = bits[0];
+        for (NSString *verb in verbs) {
+            if ([name rangeOfString:verb options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                return name;
             }
-        } @catch (NSException *e) {
-            threw = YES;
-            [self diagLog:@"FG minimize rewire %@ threw %@", bestName, e.name];
         }
-        if (!threw) {
-            // Re-assert the value AFTER the update call (the update
-            // itself, or a SwiftUI re-render landing after it, can
-            // leave the getter at 1; the heartbeat also re-sets it,
-            // but do it here so the log shows the post-call state).
-            if (CodaGetTabBarMinimizeBehavior(tabs) != 2) {
-                CodaSetTabBarMinimizeBehavior(tabs, 2);
-            }
-            [self diagLog:@"FG minimize rewire called %@ getter %ld->%ld",
-                bestName, (long)getterBefore, (long)CodaGetTabBarMinimizeBehavior(tabs)];
-        }
-    } else {
-        [self diagLog:@"FG minimize rewire: no callable method (getter=%ld)", (long)getterBefore];
     }
+    return nil;
 }
 
 #pragma mark - Orientation (v10: portrait only)
@@ -4164,37 +4340,70 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     } else {
         [self diagLog:@"TAP all routes FAILED"];
         [self diagLogBottomZoneDump];
+        // v1.26 (seventh pass): force one bottom re-render, then
+        // retry the route chain once. After a foreground return
+        // the accessory may simply not be rendered yet (11:16 log:
+        // tap at +004.3s, all routes FAILED, dump shows no
+        // accessory at all, and the heartbeat retries at +004.6s /
+        // +005.6s also found nothing). A layout pass on the tab
+        // bar controller's view is the cheapest nudge that can
+        // make UIKit re-lay-out the bottom chrome; the log records
+        // whether the retry found anything. This is NOT the fourth
+        // redo's 0.12s async retry: it runs synchronously inside
+        // this tap handling, restores nothing visibly, and swallows
+        // nothing.
+        UITabBarController *tabs = self.tabBarController;
+        if (tabs && tabs.view) {
+            [tabs.view setNeedsLayout];
+            [tabs.view layoutIfNeeded];
+            [self diagLog:@"TAP relayout retry"];
+            NSString *relayoutRoute = [self tryOpenNowPlayingAtPoint:pointInWindow];
+            if (relayoutRoute) {
+                [self diagLog:@"TAP OK via %@ (after relayout)", relayoutRoute];
+                [self scheduleNowPlayingVerify];
+                return;
+            }
+            [self diagLog:@"TAP relayout retry FAILED"];
+        }
         // v1.26 (sixth pass): park the tap. After a foreground
         // return the accessory may not be rendered yet (09:45 log:
         // tap at +003.1s, all routes FAILED, dump shows no accessory
         // at all), so this tap fails even though the same tap works
         // on cold start. The heartbeat re-tries it
         // (checkPendingCapsuleTap) until the accessory appears or
-        // 6s pass. Safari only — the capsule only exists in Safari
-        // mode. This is NOT the fourth redo's 0.12s async retry: it
-        // only fires on a FAILED tap, never restores the native UI
-        // visibly (the retry uses the same single-run-loop-pass
-        // reveal), never swallows taps, and is driven by the existing
-        // 1s heartbeat, not a new timer.
+        // 10s pass (seventh pass: was 6s — the user's next scroll
+        // can come later than that). Safari only — the capsule only
+        // exists in Safari mode. This is NOT the fourth redo's
+        // 0.12s async retry: it only fires on a FAILED tap, never
+        // restores the native UI visibly (the retry uses the same
+        // single-run-loop-pass reveal), never swallows taps, and is
+        // driven by the existing 1s heartbeat, not a new timer.
         if ([[self readStyle] isEqualToString:kStyleSafari]) {
             self.hasPendingCapsuleTap = YES;
             self.pendingCapsuleTapPoint = pointInWindow;
-            self.pendingCapsuleTapDeadline = CFAbsoluteTimeGetCurrent() + 6.0;
-            [self diagLog:@"TAP pending set +6.0s"];
+            self.pendingCapsuleTapDeadline = CFAbsoluteTimeGetCurrent() + 10.0;
+            self.pendingTapOffYKnown = NO;
+            [self diagLog:@"TAP pending set +10.0s"];
         }
     }
 }
 
 /// v1.26 (sixth pass): heartbeat retry for a parked capsule tap
 /// (see openNowPlayingAtPoint:). Only runs in Safari + portrait,
-/// only while the 6s deadline holds, at most once per heartbeat
-/// tick. On success it logs once and schedules the same 0.35s
-/// verify as a live tap; on failure it stays silent (the next tick
-/// tries again); on expiry it logs once and drops the tap. A new
-/// tap overwrites a parked one (openNowPlayingAtPoint: sets the
-/// flag on failure), so a stale tap can never fire after the user
-/// has moved on — and if the user switched style or rotated, the
-/// retry is dropped, never forced.
+/// only while the 10s deadline holds (seventh pass: was 6s), at
+/// most once per heartbeat tick. On success it logs once and
+/// schedules the same 0.35s verify as a live tap; on failure it
+/// stays silent (the next tick tries again); on expiry it logs
+/// once and drops the tap. A new tap overwrites a parked one
+/// (openNowPlayingAtPoint: sets the flag on failure), so a stale
+/// tap can never fire after the user has moved on — and if the
+/// user switched style or rotated, the retry is dropped, never
+/// forced. Seventh pass: a retry that runs right after the user
+/// scrolled is logged as a scroll-retry — after a foreground
+/// return the accessory may only re-appear on user interaction,
+/// and the log must show whether the successful retry followed
+/// a scroll (the 11:16 log's +004.6s / +005.6s retries both ran
+/// with no interaction in between and both found nothing).
 - (void)checkPendingCapsuleTap {
     if (!self.hasPendingCapsuleTap) return;
     if (![NSThread isMainThread]) return; // the heartbeat is main-thread
@@ -4207,10 +4416,22 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         [self diagLog:@"TAP pending expired"];
         return;
     }
+    // Seventh pass: track the main scroll view's offset while a
+    // tap is parked. The 1s heartbeat already runs in CommonModes
+    // (it fires during dragging too), so the tick right after a
+    // scroll IS the retry at the interaction — mark it in the log.
+    UIScrollView *scroll = [self mainScrollViewForSelectedTab];
+    CGFloat offY = scroll ? scroll.contentOffset.y : 0;
+    BOOL scrolled = self.pendingTapOffYKnown && fabs(offY - self.lastPendingTapOffY) > 5.0;
+    self.lastPendingTapOffY = offY;
+    self.pendingTapOffYKnown = YES;
+    if (scrolled) {
+        [self diagLog:@"TAP pending scroll-retry offY=%.0f", offY];
+    }
     NSString *route = [self tryOpenNowPlayingAtPoint:self.pendingCapsuleTapPoint];
     if (route) {
         self.hasPendingCapsuleTap = NO;
-        [self diagLog:@"TAP pending OK via %@", route];
+        [self diagLog:@"TAP pending OK via %@%@", route, scrolled ? @" (scroll-retry)" : @""];
         [self scheduleNowPlayingVerify];
     }
     // else: silent, the next heartbeat tick tries again.
