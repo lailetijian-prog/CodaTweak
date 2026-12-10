@@ -783,6 +783,9 @@ static NSString * const kCodaExecutableName = @"CodaIOS";
 static NSString * const kCodaBundleVersion = @"15";
 
 static NSString * const kStyleDefaultsKey = @"settings.bottomBarStyle";
+// v1.26 (thirteenth pass): diagnostic-log on/off switch, persisted
+// separately from the style so the switch survives restarts.
+static NSString * const kDiagLogEnabledDefaultsKey = @"CodaTweakDiagLogEnabled";
 static NSString * const kStyleOriginal = @"original";
 static NSString * const kStyleScrollCollapse = @"scrollCollapse";
 static NSString * const kStyleSafari = @"safari";
@@ -1418,6 +1421,10 @@ static NSString *CodaShortClassName(Class cls) {
 // when the offset moved >100pt since the last dump or the tab
 // changed, so the ring is not flooded.
 @property (nonatomic, strong) NSMutableArray<NSString *> *diagLogLines;
+// v1.26 (thirteenth pass): diagnostic-log switch (settings page).
+// YES by default. When NO, diagLog: records nothing new; the
+// existing lines stay until the user clears them.
+@property (nonatomic, assign) BOOL diagLogEnabled;
 @property (nonatomic, assign) CFAbsoluteTime diagStartTime;
 @property (nonatomic, assign) CFAbsoluteTime lastForegroundReturnTime;
 @property (nonatomic, assign) BOOL foregroundObserverInstalled;
@@ -1430,87 +1437,6 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, assign) CGFloat lastScrollDumpOffY;
 @property (nonatomic, assign) BOOL scrollDumpOffYKnown;
 @property (nonatomic, assign) NSInteger lastScrollDumpSel;
-// v1.26 (ninth pass): native-platter minimize for scroll-collapse.
-// After a background return the SwiftUI minimise wiring is dead
-// (getter stays 2 but the two native platters never switch). The
-// plugin switches the two native platters itself, by scroll
-// direction, reusing the 1s heartbeat offset — no new timer, no
-// setTabBarHidden, no tab switch, no appearance cycle. Armed on
-// foreground return (platterWiringBroken), cleared when a tab tap
-// restores the native wiring or when the native side moves the
-// platters itself. Down-scroll accumulates (≥24pt → minimise);
-// scrolling up mid-list does NOTHING (user: no up-8pt restore);
-// back at the top (offY <= 0) → expand. platterSwitchUntil
-// covers the 0.25s animation window so a heartbeat tick inside
-// it never mistakes the transition for a native move.
-@property (nonatomic, assign) BOOL platterWiringBroken;
-@property (nonatomic, assign) CGFloat platterDownAccum;
-@property (nonatomic, assign) CGFloat platterLastOffY;
-@property (nonatomic, assign) BOOL platterLastOffYKnown;
-@property (nonatomic, assign) NSInteger platterLastSelectedIndex;
-@property (nonatomic, copy) NSString *platterLastSelectedStyle;
-@property (nonatomic, assign) BOOL platterMinimizedByPlugin;
-@property (nonatomic, assign) BOOL platterStateKnown;
-@property (nonatomic, assign) CFAbsoluteTime platterSwitchUntil;
-@property (nonatomic, assign) NSInteger platterSwitchGeneration;
-@property (nonatomic, assign) BOOL platterNotFoundLogged;
-// v1.26 (twelfth pass): frame shrink. The eleventh pass proved
-// the platter hidden-states switch correctly (13:12 log: mini
-// 48x48 hid=0, full 378x62 hid=1, "PLATTER switch to minimized
-// offY=1690 (down)") but the UITabBar frame stays 420x83 — its
-// own glass still spans the full width, so the bottom still
-// looks like a full bar. Minimising must ALSO shrink the tab
-// bar frame to the minimised capsule's rect (and the container
-// wrapper with it); expanding restores the saved full frames.
-// The system layout resets the frame, so the 1s heartbeat
-// re-applies it while plugin-minimised — only when it drifted
-// back to full width, never a blind write every tick.
-// platterMiniTargetFrame is the capsule rect in tabs.view
-// coords, captured while expanded (stable regardless of the
-// tab bar's current frame); the tab bar / wrapper targets are
-// derived from it. platterFrameReapplyStreak counts
-// consecutive ticks that needed a re-apply; at 3 the frame is
-// stuck (the system forces full width on every layout) and the
-// fallback hides the tab bar's own background/glass layer
-// instead, leaving only the 48x48 capsule visible.
-@property (nonatomic, assign) CGRect platterTabBarFullFrame;
-@property (nonatomic, assign) BOOL platterTabBarFullFrameKnown;
-@property (nonatomic, assign) CGRect platterMiniFullFrame;
-@property (nonatomic, assign) CGRect platterMiniTargetFrame;
-@property (nonatomic, assign) BOOL platterMiniFrameKnown;
-@property (nonatomic, assign) CGRect platterWrapperFullFrame;
-@property (nonatomic, assign) BOOL platterWrapperFullFrameKnown;
-@property (nonatomic, assign) BOOL platterWrapperClipsToBounds;
-@property (nonatomic, assign) NSInteger platterFrameReapplyStreak;
-@property (nonatomic, assign) BOOL platterTabBarBackgroundHidden;
-// v1.26 (eleventh pass): scroll-view tracking. The first-match
-// finder (mainScrollViewForSelectedTab) returns the FIRST
-// vertically scrollable scroll view in DFS order — but the tab
-// can hold several, and the first one is not necessarily the
-// list the user scrolls (12:57 log: tracked 0x10c480000, offY
-// frozen at -121 across two heartbeats while she scrolled, no
-// PLATTER line, no SCROLL DUMP — the down accumulator never
-// grew). So each heartbeat collects ALL vertically scrollable
-// candidates and follows the one that is actually moving:
-// trackedScrollView is the current pick (weak — a rebuild nils
-// it), trackedScrollFrozenTicks counts consecutive ticks with
-// the same offset, scrollCandidateLastOffY remembers every
-// candidate's last offset so a moving one can be spotted.
-// trackedScrollChanged + trackedScrollSwitchDelta let the
-// platter driver re-baseline on a switch and credit the
-// movement that proved the new view (otherwise the drag that
-// revealed it would be lost to the re-baseline).
-// fgScrollDumpDone makes the scroll dump fire once after a
-// foreground return even when offY never moves, so the next
-// screenshot shows which view the plugin is actually watching.
-@property (nonatomic, weak) UIScrollView *trackedScrollView;
-@property (nonatomic, assign) CGFloat trackedScrollLastOffY;
-@property (nonatomic, assign) NSInteger trackedScrollFrozenTicks;
-@property (nonatomic, assign) BOOL trackedScrollFrozenLogged;
-@property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSNumber *> *scrollCandidateLastOffY;
-@property (nonatomic, assign) BOOL trackedScrollChanged;
-@property (nonatomic, assign) CGFloat trackedScrollSwitchDelta;
-@property (nonatomic, assign) BOOL fgScrollDumpDone;
 @property (nonatomic, copy) NSString *currentStyle;
 @property (nonatomic, strong) NSTimer *nowPlayingTimer;
 @property (nonatomic, strong) NSTimer *installRetryTimer;
@@ -1566,6 +1492,14 @@ static NSString *CodaShortClassName(Class cls) {
 // (defined below their callers).
 - (void)diagLog:(NSString *)format, ...;
 - (NSString *)diagLogText;
+// v1.26 (thirteenth pass): full log for the clipboard copy, the
+// persisted log switch, and the foreground auto-tap (plus its
+// button collector and the portrait check it uses).
+- (NSString *)diagLogFullText;
+- (void)setDiagLogEnabled:(BOOL)enabled;
+- (void)foregroundAutoTapCurrentTab;
+- (void)collectTabButtonsInView:(UIView *)view into:(NSMutableArray<UIControl *> *)out remaining:(NSInteger *)remaining;
+- (BOOL)isPortraitInterface;
 - (void)diagLogBottomZoneDump;
 - (void)diagLogBottomZoneDumpInView:(UIView *)view topContainer:(UIView *)topContainer
     containerHeight:(CGFloat)containerHeight remaining:(NSInteger *)remaining
@@ -1575,13 +1509,6 @@ static NSString *CodaShortClassName(Class cls) {
 - (void)installForegroundObserver;
 - (UIScrollView *)mainScrollViewForSelectedTab;
 - (UIScrollView *)mainScrollViewInView:(UIView *)view remaining:(NSInteger *)remaining;
-// v1.26 (eleventh pass): scroll-view candidate tracking.
-- (NSArray<UIScrollView *> *)scrollViewCandidatesForSelectedTab;
-- (void)collectScrollCandidatesInView:(UIView *)view remaining:(NSInteger *)remaining into:(NSMutableArray<UIScrollView *> *)out;
-- (UIScrollView *)pickTrackedScrollViewFromCandidates:(NSArray<UIScrollView *> *)candidates;
-- (UIScrollView *)trackedMainScrollViewWithCandidates:(NSArray<UIScrollView *> **)outCandidates;
-- (void)updateScrollCandidateHistory:(NSArray<UIScrollView *> *)candidates;
-- (void)diagLogScrollCandidates:(NSArray<UIScrollView *> *)candidates;
 - (BOOL)refreshTabBarController;
 - (void)scheduleNowPlayingVerify;
 - (UIView *)diagLocateAccessoryByRelaxedGeometryInView:(UIView *)container;
@@ -1590,20 +1517,6 @@ static NSString *CodaShortClassName(Class cls) {
 - (BOOL)diagSubtreeContainsTabBar:(UIView *)view;
 - (CGRect)untransformedFrameOfView:(UIView *)view inContainer:(UIView *)container;
 - (BOOL)subtreeContainsControlOrTapGesture:(UIView *)view;
-// v1.26 (ninth pass): native-platter minimize for scroll-collapse.
-- (void)updatePlatterMinimize;
-- (void)applyPlatterStateMinimized:(BOOL)minimized offY:(CGFloat)offY reason:(NSString *)reason;
-- (void)switchPlatters:(NSArray<UIView *> *)minis fulls:(NSArray<UIView *> *)fulls minimized:(BOOL)minimized offY:(CGFloat)offY reason:(NSString *)reason;
-- (void)restorePlattersToExpanded;
-- (void)findPlattersInView:(UIView *)view tabBarWidth:(CGFloat)tabBarWidth minimized:(NSMutableArray<UIView *> *)minimized full:(NSMutableArray<UIView *> *)full remaining:(NSInteger *)remaining;
-// v1.26 (twelfth pass): frame shrink for the platter minimize.
-- (UIView *)platterTabBarWrapperView;
-- (void)savePlatterFullFramesWithMinis:(NSArray<UIView *> *)minis;
-- (void)setPlatterFramesMinimized:(BOOL)minimized minis:(NSArray<UIView *> *)minis logPrefix:(NSString *)logPrefix;
-- (void)maintainPlatterFrames;
-- (BOOL)hideTabBarBackgroundView:(BOOL)hide;
-- (BOOL)hideTabBarBackgroundInView:(UIView *)view hide:(BOOL)hide remaining:(NSInteger *)remaining;
-- (NSString *)platterShortFrame:(CGRect)frame;
 
 @end
 
@@ -1627,6 +1540,9 @@ static NSString *CodaShortClassName(Class cls) {
 /// Settings" entry point.
 @interface CodaPluginSettingsViewController : UITableViewController
 @property (nonatomic, strong) UISegmentedControl *styleSegmentedControl;
+// v1.26 (thirteenth pass): while YES, the "复制到剪贴板" row shows
+// "已复制" (restored to "复制到剪贴板" ~1.5s later).
+@property (nonatomic, assign) BOOL copyFeedbackShown;
 @end
 
 @implementation CodaPluginSettingsViewController
@@ -1643,6 +1559,8 @@ static NSString *CodaShortClassName(Class cls) {
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaStyleCell"];
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaDiagCell"];
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaDiagClearCell"];
+    // v1.26 (thirteenth pass): the diagnostic-log on/off switch row.
+    [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaDiagSwitchCell"];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -1674,7 +1592,9 @@ static NSString *CodaShortClassName(Class cls) {
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 2; }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return section == 0 ? 1 : 2;
+    // v1.26 (thirteenth pass): section 1 is now 4 rows — log text,
+    // log switch, clear, copy to clipboard.
+    return section == 0 ? 1 : 4;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
@@ -1685,7 +1605,9 @@ static NSString *CodaShortClassName(Class cls) {
     if (section == 0) {
         return @"Safari 风格：竖屏底栏收成小胶囊，左推荐、右音乐库，中间上划进探索，左右滑动切歌";
     }
-    return @"切后台回来、点胶囊后，打开这里截图发给开发者。点下面一行清空日志。";
+    // v1.26 (thirteenth pass): footer mentions the switch and the
+    // copy button, so the section explains itself.
+    return @"切后台回来、点胶囊后，打开这里截图发给开发者。关掉“诊断日志”就不再记新日志；“复制到剪贴板”把全部日志复制到剪贴板。";
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -1710,6 +1632,31 @@ static NSString *CodaShortClassName(Class cls) {
                 ]];
             }
             label.text = [[CodaTweakManager sharedManager] diagLogText];
+            return cell;
+        }
+        if (indexPath.row == 1) {
+            // v1.26 (thirteenth pass): diagnostic-log on/off switch.
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaDiagSwitchCell" forIndexPath:indexPath];
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            cell.textLabel.text = @"诊断日志";
+            UISwitch *sw = (UISwitch *)cell.accessoryView;
+            if (!sw || ![sw isKindOfClass:[UISwitch class]]) {
+                sw = [[UISwitch alloc] init];
+                [sw addTarget:self action:@selector(diagLogSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+                cell.accessoryView = sw;
+            }
+            sw.on = [[CodaTweakManager sharedManager] diagLogEnabled];
+            return cell;
+        }
+        if (indexPath.row == 3) {
+            // v1.26 (thirteenth pass): copy the whole log to the
+            // clipboard. Title is exactly "复制到剪贴板"; it flips
+            // to "已复制" for ~1.5s after a tap (copyFeedbackShown).
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaDiagClearCell" forIndexPath:indexPath];
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            cell.textLabel.text = self.copyFeedbackShown ? @"已复制" : @"复制到剪贴板";
+            cell.textLabel.textAlignment = NSTextAlignmentCenter;
+            cell.textLabel.textColor = [UIColor systemBlueColor];
             return cell;
         }
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaDiagClearCell" forIndexPath:indexPath];
@@ -1755,12 +1702,38 @@ static NSString *CodaShortClassName(Class cls) {
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (indexPath.section == 1 && indexPath.row == 1) {
+    if (indexPath.section == 1 && indexPath.row == 2) {
         CodaTweakManager *manager = [CodaTweakManager sharedManager];
         [manager.diagLogLines removeAllObjects];
         [manager diagLog:@"LOG cleared by user"];
         [tableView reloadSections:[NSIndexSet indexSetWithIndex:1] withRowAnimation:UITableViewRowAnimationNone];
     }
+    if (indexPath.section == 1 && indexPath.row == 3) {
+        // v1.26 (thirteenth pass): copy the WHOLE log (all lines,
+        // not just the last 40 shown) to the system clipboard.
+        // No file, no share sheet, no mail. The row flips to
+        // "已复制" for ~1.5s; a "LOG copied to clipboard" line is
+        // also recorded (unless the log switch is off).
+        CodaTweakManager *manager = [CodaTweakManager sharedManager];
+        NSString *text = [manager diagLogFullText];
+        [[UIPasteboard generalPasteboard] setString:text];
+        [manager diagLog:@"LOG copied to clipboard (%lu lines)", (unsigned long)manager.diagLogLines.count];
+        self.copyFeedbackShown = YES;
+        [tableView reloadSections:[NSIndexSet indexSetWithIndex:1] withRowAnimation:UITableViewRowAnimationNone];
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            strongSelf.copyFeedbackShown = NO;
+            [strongSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:1] withRowAnimation:UITableViewRowAnimationNone];
+        });
+    }
+}
+
+/// v1.26 (thirteenth pass): the diagnostic-log switch. Off stops
+/// new lines (existing lines stay); on resumes recording.
+- (void)diagLogSwitchChanged:(UISwitch *)sender {
+    [[CodaTweakManager sharedManager] setDiagLogEnabled:sender.isOn];
 }
 
 #pragma mark - Style change
@@ -1809,6 +1782,10 @@ static NSString *CodaShortClassName(Class cls) {
         manager = [[CodaTweakManager alloc] init];
         manager.currentStyle = kStyleSafari;
         manager.diagLogLines = [NSMutableArray array];
+        // v1.26 (thirteenth pass): log switch, ON unless the user
+        // turned it off (persisted separately from the style).
+        id diagEnabled = [[NSUserDefaults standardUserDefaults] objectForKey:kDiagLogEnabledDefaultsKey];
+        manager.diagLogEnabled = diagEnabled ? [diagEnabled boolValue] : YES;
         manager.diagStartTime = CFAbsoluteTimeGetCurrent();
         manager.lastDiagSelectedIndex = -1;
         manager.lastDiagGetter = -99;
@@ -2006,11 +1983,12 @@ static NSString *CodaShortClassName(Class cls) {
 
 /// Foreground-return timestamp for the heartbeat log. Only
 /// WillEnterForeground is observed (one fire per return;
-/// DidBecomeActive would double it). The handler only records the
-/// time and logs one line — it does NOT rewire, re-assert or touch
-/// anything. The timestamp exists so the heartbeat can log every
-/// tick for 10s after a return, making one scroll test fully
-/// visible in the log.
+/// DidBecomeActive would double it). The handler records the
+/// time, logs one line, and — v1.26 (thirteenth pass) — schedules
+/// foregroundAutoTapCurrentTab 0.4s later, so the UI is back
+/// before the tap. The timestamp also exists so the heartbeat can
+/// log every tick for 10s after a return, making one scroll test
+/// fully visible in the log.
 - (void)installForegroundObserver {
     if (self.foregroundObserverInstalled) return;
     self.foregroundObserverInstalled = YES;
@@ -2028,38 +2006,122 @@ static NSString *CodaShortClassName(Class cls) {
         if (CFAbsoluteTimeGetCurrent() - strongSelf.lastForegroundReturnTime < 1.0) return;
         strongSelf.lastForegroundReturnTime = CFAbsoluteTimeGetCurrent();
         [strongSelf diagLog:@"FG notification received"];
-        // v1.26 (ninth pass): arm the platter switch. After a
-        // background return the SwiftUI minimise wiring is dead
-        // (getter stays 2 but the platters never switch); the
-        // plugin switches the two native platters itself until
-        // a tab tap restores the native wiring. Tracking resets
-        // so the next heartbeat re-baselines cleanly.
-        strongSelf.platterWiringBroken = YES;
-        strongSelf.platterLastOffYKnown = NO;
-        strongSelf.platterDownAccum = 0;
-        strongSelf.platterLastSelectedIndex = -1;
-        strongSelf.platterStateKnown = NO;
-        strongSelf.platterNotFoundLogged = NO;
-        // v1.26 (twelfth pass): fresh frame-shrink streak for
-        // this foreground return (the background state is gone
-        // either way — a stuck-frame count must not carry over).
-        strongSelf.platterFrameReapplyStreak = 0;
-        // v1.26 (eleventh pass): reset the scroll-view tracker
-        // too — a background return can rebuild the hierarchy,
-        // so the next heartbeat re-picks the tracked view from
-        // scratch instead of trusting a pre-return pointer, and
-        // the forced scroll dump fires once for this return.
-        strongSelf.trackedScrollView = nil;
-        strongSelf.trackedScrollFrozenTicks = 0;
-        strongSelf.trackedScrollFrozenLogged = NO;
-        strongSelf.trackedScrollChanged = NO;
-        strongSelf.trackedScrollSwitchDelta = 0;
-        strongSelf.fgScrollDumpDone = NO;
-        [strongSelf.scrollCandidateLastOffY removeAllObjects];
-        if ([[strongSelf readStyle] isEqualToString:kStyleScrollCollapse]) {
-            [strongSelf diagLog:@"PLATTER armed after FG"];
-        }
+        // v1.26 (thirteenth pass): tap the currently selected tab
+        // button once, 0.4s after the return, so the UI is back
+        // before the tap. The 1s dedupe above guarantees one
+        // schedule per return. The tap itself is guarded inside
+        // foregroundAutoTapCurrentTab (scroll-collapse + portrait
+        // only; other styles never fire).
+        __weak typeof(strongSelf) weakTap = strongSelf;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            __strong typeof(weakTap) strongTap = weakTap;
+            if (strongTap) [strongTap foregroundAutoTapCurrentTab];
+        });
     }];
+}
+
+/// v1.26 (thirteenth pass): after a background return, tap the
+/// currently selected tab button ONCE — the SAME tab, never
+/// another one. (The seventh pass switched to another tab and
+/// back and made things worse; this is a different mechanism.)
+/// The user found that tapping any bottom button by hand restores
+/// scroll-collapse after a return; this replays exactly that tap
+/// so she does not have to. Only in scroll-collapse style and
+/// portrait; other styles are untouched, and nothing is tapped
+/// while a sheet (Now Playing, Settings…) is presented.
+/// Side effect, by design: it IS a manual tap, so if Coda scrolls
+/// the current tab to the top / refreshes on re-tap, this does
+/// the same — that "tap the bottom to refresh" effect is what
+/// the user asked for.
+- (void)foregroundAutoTapCurrentTab {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self foregroundAutoTapCurrentTab]; });
+        return;
+    }
+    if (!self.enabled) return;
+    if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
+    if (![self isPortraitInterface]) {
+        [self diagLog:@"FG auto-tap skipped landscape"];
+        return;
+    }
+    if (![self refreshTabBarController]) {
+        [self diagLog:@"FG auto-tap no live tabs"];
+        return;
+    }
+    UITabBarController *tabs = self.tabBarController;
+    if (!tabs || !tabs.tabBar) {
+        [self diagLog:@"FG auto-tap no tab bar"];
+        return;
+    }
+    // Do not tap under a presented sheet (Now Playing, Settings…).
+    if (tabs.presentedViewController) {
+        [self diagLog:@"FG auto-tap skipped sheet=%@", CodaShortClassName([tabs.presentedViewController class])];
+        return;
+    }
+    NSInteger sel = tabs.selectedIndex;
+    // Collect the full-size tab buttons left→right. _UITabButton
+    // is a private class, matched by name string like the rest of
+    // this file. The minimized capsule also holds a 48x48
+    // _UITabButton, so only buttons wider than 100pt count — the
+    // three real tab buttons are ~130pt wide. Order by x, so
+    // index == tab index (0 推荐 / 1 探索 / 2 音乐库).
+    NSMutableArray<UIControl *> *buttons = [NSMutableArray array];
+    NSInteger remaining = 500;
+    [self collectTabButtonsInView:tabs.tabBar into:buttons remaining:&remaining];
+    [buttons sortUsingComparator:^NSComparisonResult(UIControl *a, UIControl *b) {
+        CGFloat xa = a.frame.origin.x, xb = b.frame.origin.x;
+        if (xa < xb) return NSOrderedAscending;
+        if (xa > xb) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+    if (sel < 0 || sel >= (NSInteger)buttons.count) {
+        [self diagLog:@"FG auto-tap no button sel=%ld found=%lu", (long)sel, (unsigned long)buttons.count];
+        return;
+    }
+    UIControl *button = buttons[(NSUInteger)sel];
+    NSArray<NSString *> *names = @[@"推荐", @"探索", @"音乐库"];
+    NSString *name = (sel >= 0 && sel < (NSInteger)names.count) ? names[(NSUInteger)sel] : [NSString stringWithFormat:@"tab%ld", (long)sel];
+    @try {
+        if (button.allTargets.count > 0) {
+            [button sendActionsForControlEvents:UIControlEventTouchUpInside];
+            [self diagLog:@"FG auto-tap tab sel=%ld %@ targets=%lu", (long)sel, name, (unsigned long)button.allTargets.count];
+        } else {
+            // The button has no targets (SwiftUI-driven tab bar):
+            // fall back to the tab bar delegate's selection
+            // callback for the same item — still the same tab,
+            // still one selection event, no tab switch.
+            id<UITabBarDelegate> delegate = tabs.tabBar.delegate;
+            NSArray<UITabBarItem *> *items = tabs.tabBar.items;
+            if (delegate && [delegate respondsToSelector:@selector(tabBar:didSelectItem:)] &&
+                items && sel < (NSInteger)items.count) {
+                [delegate tabBar:tabs.tabBar didSelectItem:items[(NSUInteger)sel]];
+                [self diagLog:@"FG auto-tap via delegate sel=%ld %@", (long)sel, name];
+            } else {
+                [self diagLog:@"FG auto-tap no targets sel=%ld %@", (long)sel, name];
+            }
+        }
+    } @catch (NSException *e) {
+        [self diagLog:@"FG auto-tap failed sel=%ld %@", (long)sel, e.reason ?: @"?"];
+    }
+}
+
+/// Recursive _UITabButton collector for foregroundAutoTapCurrentTab.
+/// Only UIControl instances wider than 100pt are kept (the
+/// minimized capsule's 48x48 button is skipped); bounded to 500
+/// nodes so a weird hierarchy cannot spin.
+- (void)collectTabButtonsInView:(UIView *)view into:(NSMutableArray<UIControl *> *)out remaining:(NSInteger *)remaining {
+    if (!view || *remaining <= 0) return;
+    for (UIView *sub in view.subviews) {
+        if (*remaining <= 0) return;
+        (*remaining)--;
+        if ([CodaShortClassName([sub class]) isEqualToString:@"_UITabButton"] &&
+            [sub isKindOfClass:[UIControl class]] &&
+            sub.bounds.size.width > 100.0) {
+            [out addObject:(UIControl *)sub];
+            continue;
+        }
+        [self collectTabButtonsInView:sub into:out remaining:remaining];
+    }
 }
 
 /// Ring log: one line per event, timestamped in seconds since
@@ -2068,6 +2130,9 @@ static NSString *CodaShortClassName(Class cls) {
 /// dispatched, so logging can never change scheduling.
 - (void)diagLog:(NSString *)format, ... {
     if (![NSThread isMainThread]) return;
+    // v1.26 (thirteenth pass): the settings-page switch. Off means
+    // no new lines; existing lines stay until the user clears them.
+    if (!self.diagLogEnabled) return;
     va_list args;
     va_start(args, format);
     NSString *msg = [[NSString alloc] initWithFormat:format arguments:args];
@@ -2085,6 +2150,24 @@ static NSString *CodaShortClassName(Class cls) {
     if (lines.count == 0) return @"（暂无日志）";
     NSUInteger from = lines.count > 40 ? lines.count - 40 : 0;
     return [[lines subarrayWithRange:NSMakeRange(from, lines.count - from)] componentsJoinedByString:@"\n"];
+}
+
+/// v1.26 (thirteenth pass): ALL log lines for the clipboard copy
+/// ("复制到剪贴板"), not just the last 40 the viewer shows.
+- (NSString *)diagLogFullText {
+    NSArray<NSString *> *lines = self.diagLogLines ?: @[];
+    if (lines.count == 0) return @"（暂无日志）";
+    return [lines componentsJoinedByString:@"\n"];
+}
+
+/// v1.26 (thirteenth pass): persist the diagnostic-log switch
+/// (settings page). Manual setter so the value survives restarts.
+/// Assigns the ivar directly — self.diagLogEnabled here would
+/// recurse into this very setter.
+- (void)setDiagLogEnabled:(BOOL)enabled {
+    _diagLogEnabled = enabled;
+    [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kDiagLogEnabledDefaultsKey];
+    [[NSUserDefaults standardUserDefaults] synchronize];
 }
 
 /// The main VERTICAL scroll view of the currently selected tab —
@@ -2126,192 +2209,14 @@ static NSString *CodaShortClassName(Class cls) {
     return nil;
 }
 
-/// v1.26 (eleventh pass): ALL vertically scrollable scroll views
-/// of the currently selected tab. The old first-match finder
-/// returns the first one in DFS order, which is not necessarily
-/// the list the user scrolls — after a background return the
-/// hierarchy can hold several (nested lists, rebuilt pages),
-/// and the first one can sit frozen at the top while the real
-/// list moves. Collect up to 12 candidates (bounded walk, 2000
-/// nodes); the tracker below picks the one that is actually
-/// moving. Unlike the old finder, this DOES descend into a
-/// scroll view that fails the test — the main list can be nested
-/// inside a non-scrollable container scroll view (the old
-/// `continue` skipped that whole subtree and missed it).
-/// Horizontal shelves are not descended into: their cells are
-/// not the page's main scroller.
-- (NSArray<UIScrollView *> *)scrollViewCandidatesForSelectedTab {
-    UITabBarController *tabs = self.tabBarController;
-    UIViewController *selected = tabs.selectedViewController;
-    if (!selected || !selected.view) return @[];
-    NSMutableArray<UIScrollView *> *out = [NSMutableArray array];
-    NSInteger remaining = 2000;
-    [self collectScrollCandidatesInView:selected.view remaining:&remaining into:out];
-    return out;
-}
-
-- (void)collectScrollCandidatesInView:(UIView *)view remaining:(NSInteger *)remaining into:(NSMutableArray<UIScrollView *> *)out {
-    if (!view || *remaining <= 0 || out.count >= 12) return;
-    for (UIView *sub in view.subviews) {
-        if (*remaining <= 0 || out.count >= 12) return;
-        (*remaining)--;
-        if ([sub isKindOfClass:[UIScrollView class]]) {
-            UIScrollView *sv = (UIScrollView *)sub;
-            BOOL vertical = (sv.window && sv.bounds.size.width > 0 && sv.bounds.size.height > 0 &&
-                             sv.contentSize.height > sv.bounds.size.height + 20.0);
-            if (vertical) [out addObject:sv];
-            // A horizontal shelf (wide content, no vertical
-            // overflow) is not descended into — its cells are
-            // not the page's main scroller. Anything else is
-            // descended into, so a main list nested inside a
-            // non-scrollable container is still found.
-            BOOL horizontalShelf = (sv.contentSize.width > sv.bounds.size.width + 20.0 &&
-                                    sv.contentSize.height <= sv.bounds.size.height + 20.0);
-            if (!horizontalShelf) {
-                [self collectScrollCandidatesInView:sub remaining:remaining into:out];
-            }
-            continue;
-        }
-        [self collectScrollCandidatesInView:sub remaining:remaining into:out];
-    }
-}
-
-/// Pick the tracked view from the candidates: the main list
-/// spans the tab width, nested scrollers don't — so prefer a
-/// full-width (≥80% of the tab bar width) candidate with the
-/// largest content; fall back to the largest content overall.
-- (UIScrollView *)pickTrackedScrollViewFromCandidates:(NSArray<UIScrollView *> *)candidates {
-    CGFloat tabWidth = self.tabBarController.tabBar.bounds.size.width;
-    UIScrollView *best = nil;
-    CGFloat bestContent = -1;
-    for (UIScrollView *sv in candidates) {
-        if (tabWidth > 0 && sv.bounds.size.width < tabWidth * 0.8) continue;
-        if (sv.contentSize.height > bestContent) { bestContent = sv.contentSize.height; best = sv; }
-    }
-    if (best) return best;
-    for (UIScrollView *sv in candidates) {
-        if (sv.contentSize.height > bestContent) { bestContent = sv.contentSize.height; best = sv; }
-    }
-    return best;
-}
-
-/// Per-heartbeat tracker (called from diagLogScrollHeartbeat,
-/// before the platter driver runs in the same tick). Re-scans
-/// the candidates every tick — never trusts a cached pointer:
-/// if the tracked view is gone (deallocated / rebuilt / tab
-/// changed) it re-picks and logs old -> new. If the tracked
-/// offset is frozen for 3 ticks, it looks for another candidate
-/// whose offset IS moving and switches to it, logging the
-/// switch; the movement that proved the new view is kept in
-/// trackedScrollSwitchDelta so the driver credits that drag
-/// instead of losing it to the re-baseline. If nothing is
-/// moving, it logs the freeze once per episode (never spams).
-/// Returns the tracked view (nil when the tab has no vertical
-/// scroller) and the candidate list via outCandidates.
-- (UIScrollView *)trackedMainScrollViewWithCandidates:(NSArray<UIScrollView *> **)outCandidates {
-    NSArray<UIScrollView *> *cands = [self scrollViewCandidatesForSelectedTab];
-    if (outCandidates) *outCandidates = cands;
-    self.trackedScrollChanged = NO;
-    self.trackedScrollSwitchDelta = 0;
-    UIScrollView *tracked = self.trackedScrollView;
-    if (!tracked || ![cands containsObject:tracked]) {
-        UIScrollView *pick = [self pickTrackedScrollViewFromCandidates:cands];
-        if (pick != tracked) {
-            [self diagLog:@"SCROLL track %p -> %p (%@)", tracked, pick,
-                tracked ? @"rebuilt/gone" : @"first pick"];
-            self.trackedScrollChanged = YES;
-        }
-        self.trackedScrollView = pick;
-        self.trackedScrollLastOffY = pick ? pick.contentOffset.y : 0;
-        self.trackedScrollFrozenTicks = 0;
-        self.trackedScrollFrozenLogged = NO;
-        tracked = pick;
-    }
-    if (!tracked) {
-        // Keep the per-candidate history fresh even with no
-        // tracked view, so a later pick can spot movement.
-        [self updateScrollCandidateHistory:cands];
-        return nil;
-    }
-    CGFloat offY = tracked.contentOffset.y;
-    if (fabs(offY - self.trackedScrollLastOffY) > 0.5) {
-        self.trackedScrollLastOffY = offY;
-        self.trackedScrollFrozenTicks = 0;
-        self.trackedScrollFrozenLogged = NO;
-    } else {
-        self.trackedScrollFrozenTicks++;
-        if (self.trackedScrollFrozenTicks >= 3) {
-            UIScrollView *moving = nil;
-            CGFloat movingDelta = 0;
-            for (UIScrollView *sv in cands) {
-                if (sv == tracked) continue;
-                NSNumber *prev = self.scrollCandidateLastOffY[@((NSUInteger)sv)];
-                if (!prev) continue;
-                CGFloat d = sv.contentOffset.y - prev.doubleValue;
-                if (fabs(d) > 0.5) { moving = sv; movingDelta = d; break; }
-            }
-            if (moving) {
-                [self diagLog:@"SCROLL switch to moving %p offY=%.0f (tracked %p frozen %ld ticks)",
-                    moving, moving.contentOffset.y, tracked, (long)self.trackedScrollFrozenTicks];
-                self.trackedScrollView = moving;
-                self.trackedScrollLastOffY = moving.contentOffset.y;
-                self.trackedScrollFrozenTicks = 0;
-                self.trackedScrollFrozenLogged = NO;
-                self.trackedScrollChanged = YES;
-                self.trackedScrollSwitchDelta = movingDelta;
-                tracked = moving;
-            } else if (!self.trackedScrollFrozenLogged) {
-                self.trackedScrollFrozenLogged = YES;
-                [self diagLog:@"SCROLL tracked %p frozen offY=%.0f (%ld ticks, no moving candidate)",
-                    tracked, offY, (long)self.trackedScrollFrozenTicks];
-            }
-        }
-    }
-    [self updateScrollCandidateHistory:cands];
-    return tracked;
-}
-
-/// Remember every candidate's current offset, pruning entries
-/// for views that left the hierarchy (keeps the dict small
-/// across rebuilds). Read by the tracker above to spot which
-/// candidate is actually moving.
-- (void)updateScrollCandidateHistory:(NSArray<UIScrollView *> *)cands {
-    if (!self.scrollCandidateLastOffY) self.scrollCandidateLastOffY = [NSMutableDictionary dictionary];
-    NSMutableDictionary<NSNumber *, NSNumber *> *next = [NSMutableDictionary dictionary];
-    for (UIScrollView *sv in cands) {
-        next[@((NSUInteger)sv)] = @(sv.contentOffset.y);
-    }
-    self.scrollCandidateLastOffY = next;
-}
-
-/// Log the candidate list (max 5 lines) inside a scroll dump,
-/// so the next screenshot shows every vertical scroller the
-/// plugin can see — pointer, size, offset, content height.
-/// This is the evidence that tells a wrong pick apart from a
-/// missing list.
-- (void)diagLogScrollCandidates:(NSArray<UIScrollView *> *)candidates {
-    NSInteger shown = 0;
-    for (UIScrollView *sv in candidates) {
-        if (shown >= 5) break;
-        [self diagLog:@"SCROLL cand %p %.0fx%.0f offY=%.0f contentH=%.0f%@",
-            sv, sv.bounds.size.width, sv.bounds.size.height,
-            sv.contentOffset.y, sv.contentSize.height,
-            (sv == self.trackedScrollView) ? @" <= tracked" : @""];
-        shown++;
-    }
-    if (candidates.count == 0) [self diagLog:@"SCROLL cand none"];
-}
-
 /// Re-find the tab bar controller from the key window and accept
 /// it ONLY when its view is actually in a window. After a
 /// background return SwiftUI can re-host the TabView, so the cached
 /// reference may point at a detached instance. When no live
 /// controller is found the old cache is kept; returns YES only
 /// when self.tabBarController is a live, windowed controller.
-/// Called from the diagnostic heartbeat and from the platter
-/// minimize driver below — both only refresh the cache to a live
-/// windowed controller (never clear it), so it cannot change
-/// behaviour.
+/// Called ONLY from the diagnostic heartbeat below — never from
+/// the style/maintenance paths, so it cannot change behaviour.
 - (BOOL)refreshTabBarController {
     UIWindow *key = [self keyWindow];
     UITabBarController *tabs = nil;
@@ -2488,20 +2393,10 @@ static NSString *CodaShortClassName(Class cls) {
 /// the getter drops 2->1 (something rewrites it between rewires —
 /// the plugin cannot hook UIKit's setter, so the evidence is
 /// TIMING) and, while scrolling, a bottom-zone dump that catches
-/// the ghosting (at most one dump per 3s, 1s within 10s after a
-/// foreground return, only when the offset moved >100pt since the
-/// last dump or the tab changed). This method only READS state —
-/// the collapse itself is still the native minimise, exactly as
-/// in v1.25 (the ninth pass switches the platters in
-/// updatePlatterMinimize, a separate method below).
-/// v1.26 (eleventh pass): the scroll view is picked by the
-/// candidate tracker (trackedMainScrollViewWithCandidates), not
-/// the old first-match finder — the tab can hold several
-/// vertical scrollers and the first one is not necessarily the
-/// list the user scrolls. Within 10s after a foreground return
-/// the dump also fires once even when the offset never moves,
-/// and the dump lists the candidates, so the next screenshot
-/// shows which view the plugin is watching.
+/// the ghosting (at most one dump per 3s, only when the offset
+/// moved >100pt since the last dump or the tab changed). This
+/// method only READS state — the collapse itself is still the
+/// native minimise, exactly as in v1.25.
 - (void)diagLogScrollHeartbeat {
     if (![NSThread isMainThread]) return;
     if (!self.enabled) return;
@@ -2514,12 +2409,7 @@ static NSString *CodaShortClassName(Class cls) {
     UITabBarController *tabs = self.tabBarController;
     NSInteger getter = CodaGetTabBarMinimizeBehavior(tabs);
     NSInteger selected = tabs.selectedIndex;
-    UIScrollView *scroll = nil;
-    NSArray<UIScrollView *> *scrollCandidates = nil;
-    // v1.26 (eleventh pass): the tracked view from the candidate
-    // tracker — never the old first-match finder, which can
-    // return a frozen view the user is not scrolling.
-    scroll = [self trackedMainScrollViewWithCandidates:&scrollCandidates];
+    UIScrollView *scroll = [self mainScrollViewForSelectedTab];
     NSUInteger scrollAddr = (NSUInteger)scroll;
     NSUInteger tabsAddr = (NSUInteger)tabs;
     CGRect tabBarFrame = tabs.tabBar.frame;
@@ -2554,27 +2444,14 @@ static NSString *CodaShortClassName(Class cls) {
     // against the scroll dump is what proves the tap restores it.
     BOOL tabChanged = (selected != self.lastScrollDumpSel);
     BOOL offsetMoved = (!self.scrollDumpOffYKnown || fabs(offY - self.lastScrollDumpOffY) > 100.0);
-    // v1.26 (ninth pass): within 10s after a foreground return
-    // the cooldown is 1s (not 3s), so a fast scroll logs several
-    // dumps and the ghosting moment is visible instead of
-    // scrolling out of the 40-line window.
-    // v1.26 (eleventh pass): within 10s after a foreground
-    // return, dump ONCE even when the offset never moves — the
-    // 12:57 log had no dump at all (offY frozen at -121), so the
-    // next screenshot could not show which view the plugin was
-    // watching. The candidate lines inside the dump are that
-    // evidence.
-    BOOL forceAfterFG = (inFgWindow && !self.fgScrollDumpDone);
-    BOOL cooldownOk = (CFAbsoluteTimeGetCurrent() - self.lastScrollDumpTime) > (inFgWindow ? 1.0 : 3.0);
-    if (scroll && (tabChanged || offsetMoved || forceAfterFG) && cooldownOk) {
+    BOOL cooldownOk = (CFAbsoluteTimeGetCurrent() - self.lastScrollDumpTime) > 3.0;
+    if (scroll && (tabChanged || offsetMoved) && cooldownOk) {
         [self diagLog:@"SCROLL DUMP offY=%.0f sel=%ld (ghost check)", offY, (long)selected];
-        [self diagLogScrollCandidates:scrollCandidates];
         [self diagLogBottomZoneDump];
         self.lastScrollDumpTime = CFAbsoluteTimeGetCurrent();
         self.lastScrollDumpOffY = offY;
         self.scrollDumpOffYKnown = YES;
         self.lastScrollDumpSel = selected;
-        self.fgScrollDumpDone = YES;
     }
 }
 
@@ -2622,525 +2499,6 @@ static NSString *CodaShortClassName(Class cls) {
     if (current != 2) {
         CodaSetTabBarMinimizeBehavior(self.tabBarController, 2); // OnScrollDown
     }
-}
-
-#pragma mark - Native-platter minimize (v1.26, ninth pass)
-
-/// v1.26 (ninth pass): after a background return the SwiftUI
-/// minimise wiring is dead — getter stays 2 (.onScrollDown) but
-/// the two native platters never switch (11:57 log: offY=1333,
-/// tabBarY=829, tabBarH=83, hid=0; SCROLL DUMP shows the 48x48
-/// minimised capsule HIDDEN and the 378x62 full tab bar VISIBLE).
-/// The plugin switches the two native platters itself, by scroll
-/// direction, reusing the 1s heartbeat offset — no new timer, no
-/// setTabBarHidden, no tab switch, no appearance cycle. This is
-/// NOT the forbidden setTabBarHidden simulation: that call hides
-/// the WHOLE tab bar (including the mini player) and changes the
-/// style; switching platters only toggles the two views the
-/// system itself toggles when it minimises — the minimised
-/// capsule IS the native minimise, the mini player is untouched,
-/// nothing is drawn by the plugin. Armed on foreground return,
-/// cleared when a tab tap restores the native wiring or when the
-/// native side moves the platters itself.
-/// Rules (user-corrected): down-scroll accumulates, ≥24pt →
-/// minimise; back at the top (offY <= 0) → expand; scrolling up
-/// mid-list does NOTHING (no up-8pt restore — user: not needed);
-/// a tab tap restores natively (not our job).
-/// v1.26 (twelfth pass): hidden-states alone are NOT enough —
-/// the 13:12 log proved the switch fires and the platters are
-/// right (mini hid=0, full hid=1) while the UITabBar frame stays
-/// 420x83, so its own glass still spans the full width.
-/// Minimising also shrinks the tab bar frame to the capsule
-/// rect (and the container wrapper with it); expanding restores
-/// the saved full frames. The heartbeat re-applies the frame
-/// when the system layout resets it; if it will not stay shrunk
-/// (3 consecutive re-applies) the fallback hides the tab bar's
-/// own background layer instead. Still no setTabBarHidden.
-
-/// Find the two native platters inside the tab bar: the small
-/// minimised capsule (~48x48, < 25% of the tab bar width) and
-/// the full tab bar (~378x62, > 50% of the tab bar width).
-/// Relative widths, not absolute points, so it holds on any
-/// device width. Class match is by suffix, and BOTH platter
-/// class names must be accepted: the minimised capsule is
-/// "UIKit._UITabBarPlatterView" (48x48) while the full tab bar
-/// is "UIKit._UITabBarItemPlatterView" (378x62) — the capsule
-/// lacks the "Item" in the middle, so a single
-/// "_UITabBarItemPlatterView" suffix misses it entirely.
-/// (12:41 log, v1.26 redo 9: "PLATTER not found min=0 full=1"
-/// while the dump showed the 48x48 _UITabBarPlatterView right
-/// there — that one-line miss was the whole bug.) The
-/// ContentView/BadgeContainerView children end in "ContentView"
-/// / "BadgeContainerView", so the two exact suffixes do not
-/// match them. Bounded walk (500 nodes);
-/// collects ALL matches into the arrays (ghosting can stack two
-/// full bars).
-- (void)findPlattersInView:(UIView *)view tabBarWidth:(CGFloat)tabBarWidth
-                 minimized:(NSMutableArray<UIView *> *)minimized
-                      full:(NSMutableArray<UIView *> *)full
-                 remaining:(NSInteger *)remaining {
-    if (!view || *remaining <= 0 || tabBarWidth <= 0) return;
-    for (UIView *sub in view.subviews) {
-        if (*remaining <= 0) return;
-        (*remaining)--;
-        NSString *subCls = NSStringFromClass([sub class]);
-        if ([subCls hasSuffix:@"_UITabBarPlatterView"] ||
-            [subCls hasSuffix:@"_UITabBarItemPlatterView"]) {
-            CGFloat w = sub.bounds.size.width;
-            if (w < tabBarWidth * 0.25) [minimized addObject:sub];
-            else if (w > tabBarWidth * 0.5) [full addObject:sub];
-        }
-        [self findPlattersInView:sub tabBarWidth:tabBarWidth minimized:minimized full:full remaining:remaining];
-    }
-}
-
-/// Put the native bar back to its expanded state (minimised
-/// capsule hidden, full tab bar visible). Called from
-/// restoreStockBar, so every style switch / rotation / re-apply
-/// starts from a clean expanded bar. Only touches the two
-/// platters; never calls setTabBarHidden. Resets the tracking
-/// (offset baseline, down accumulator, state-known) so the next
-/// heartbeat re-baselines instead of mistaking the restore for
-/// a native move. Does NOT clear platterWiringBroken — switching
-/// styles does not re-render the minimise wiring, so a return
-/// to scroll-collapse after a background return is still broken
-/// until a tab tap.
-- (void)restorePlattersToExpanded {
-    UITabBarController *tabs = self.tabBarController;
-    if (!tabs || !tabs.tabBar) return;
-    NSMutableArray<UIView *> *minis = [NSMutableArray array];
-    NSMutableArray<UIView *> *fulls = [NSMutableArray array];
-    NSInteger remaining = 500;
-    [self findPlattersInView:tabs.tabBar tabBarWidth:tabs.tabBar.bounds.size.width
-                   minimized:minis full:fulls remaining:&remaining];
-    BOOL changed = NO;
-    for (UIView *v in minis) {
-        if (!v.hidden) { v.hidden = YES; v.alpha = 1.0; changed = YES; }
-    }
-    for (UIView *v in fulls) {
-        if (v.hidden || v.alpha < 1.0) { v.hidden = NO; v.alpha = 1.0; changed = YES; }
-    }
-    if (changed) [self diagLog:@"PLATTER restored expanded"];
-    // v1.26 (twelfth pass): also restore the frames the shrink
-    // changed (tab bar + wrapper + mini platter) and unhide the
-    // background layer if the stuck-frame fallback hid it. No-op
-    // when nothing was ever shrunk (full frames unknown).
-    [self setPlatterFramesMinimized:NO minis:minis logPrefix:@"restore"];
-    if (self.platterTabBarBackgroundHidden) [self hideTabBarBackgroundView:NO];
-    self.platterFrameReapplyStreak = 0;
-    // Neutralise any in-flight switch animation so its completion
-    // cannot re-hide a platter after this restore.
-    self.platterSwitchGeneration++;
-    self.platterStateKnown = NO;
-    self.platterLastOffYKnown = NO;
-    self.platterDownAccum = 0;
-}
-
-/// Per-heartbeat driver (1s timer, right after
-/// diagLogScrollHeartbeat). Only runs in scroll-collapse +
-/// portrait while the wiring is known broken (armed on
-/// foreground return). Tracks the scroll offset: down-scroll
-/// accumulates (≥24pt → minimise); back at the top (offY <= 0)
-/// → expand; scrolling up mid-list does nothing (user: no
-/// up-8pt restore). A tab change means the native wiring is
-/// back — stand down immediately.
-- (void)updatePlatterMinimize {
-    if (![NSThread isMainThread]) return;
-    if (!self.enabled) return;
-    if (![self refreshTabBarController]) return;
-    UITabBarController *tabs = self.tabBarController;
-    if (!tabs || !tabs.tabBar) return;
-    NSString *style = [self readStyle];
-    NSInteger selected = tabs.selectedIndex;
-    // Track the selected tab in every style, so a tab tap in
-    // another style is recorded — not mistaken for a wiring
-    // restore when the user comes back to scroll-collapse. A
-    // tab tap restores the native wiring (user-confirmed) only
-    // when it happens while in scroll-collapse.
-    if (self.platterLastSelectedIndex != -1 && selected != self.platterLastSelectedIndex &&
-        [style isEqualToString:kStyleScrollCollapse] &&
-        [self.platterLastSelectedStyle isEqualToString:kStyleScrollCollapse]) {
-        self.platterWiringBroken = NO;
-        self.platterStateKnown = NO;
-        [self diagLog:@"PLATTER tab changed sel=%ld, native wiring back", (long)selected];
-        // v1.26 (twelfth pass): yield the frames too — a tab tap
-        // hands the bar back to the native side, so a
-        // plugin-shrunk frame must not linger under the native
-        // expanded platters.
-        if (self.platterMinimizedByPlugin) {
-            NSMutableArray<UIView *> *tabMinis = [NSMutableArray array];
-            NSMutableArray<UIView *> *tabFulls = [NSMutableArray array];
-            NSInteger tabRemaining = 500;
-            [self findPlattersInView:tabs.tabBar tabBarWidth:tabs.tabBar.bounds.size.width
-                           minimized:tabMinis full:tabFulls remaining:&tabRemaining];
-            [self setPlatterFramesMinimized:NO minis:tabMinis logPrefix:@"tab"];
-            if (self.platterTabBarBackgroundHidden) [self hideTabBarBackgroundView:NO];
-            self.platterFrameReapplyStreak = 0;
-            self.platterMinimizedByPlugin = NO;
-        }
-        self.platterLastSelectedIndex = selected;
-        self.platterLastSelectedStyle = style;
-        return;
-    }
-    self.platterLastSelectedIndex = selected;
-    self.platterLastSelectedStyle = style;
-    if (![style isEqualToString:kStyleScrollCollapse]) return;
-    if (![self isPortraitInterface]) return;
-    if (!self.platterWiringBroken) return;
-    // v1.26 (eleventh pass): use the heartbeat's tracked view
-    // (picked by the candidate tracker in the same tick) — never
-    // the old first-match finder, which can return a frozen view
-    // the user is not scrolling. If the tracker switched views
-    // this tick, re-baseline AND credit the movement that proved
-    // the new view, so the drag that revealed it still counts
-    // toward the 24pt instead of being lost to the re-baseline.
-    UIScrollView *scroll = self.trackedScrollView ?: [self mainScrollViewForSelectedTab];
-    if (!scroll) return;
-    CGFloat offY = scroll.contentOffset.y;
-    if (self.trackedScrollChanged || !self.platterLastOffYKnown) {
-        self.platterLastOffY = offY;
-        self.platterLastOffYKnown = YES;
-        self.trackedScrollChanged = NO;
-        if (self.trackedScrollSwitchDelta > 0) {
-            self.platterDownAccum += self.trackedScrollSwitchDelta;
-            self.trackedScrollSwitchDelta = 0;
-            if (self.platterDownAccum >= 24.0) {
-                [self applyPlatterStateMinimized:YES offY:offY reason:@"down"];
-            }
-        }
-        return; // baseline tick — record, don't switch yet
-    }
-    CGFloat delta = offY - self.platterLastOffY;
-    self.platterLastOffY = offY;
-    if (delta > 0) {
-        self.platterDownAccum += delta;
-        if (self.platterDownAccum >= 24.0) {
-            [self applyPlatterStateMinimized:YES offY:offY reason:@"down"];
-        }
-    } else {
-        // Direction changed or at rest: the down run is over.
-        self.platterDownAccum = 0;
-        // Back at the top → expand. Scrolling up mid-list does
-        // nothing (user: no up-8pt restore).
-        if (offY <= 0) {
-            [self applyPlatterStateMinimized:NO offY:offY reason:@"top"];
-        }
-    }
-}
-
-/// Decide and apply one platter state. Reads the current
-/// hidden states, stands down if the native side moved them
-/// (the wiring is alive again), and crossfades to the desired
-/// state otherwise. Both-visible is the ghosting state the user
-/// reported — the native side is not keeping the platters
-/// exclusive, so the desired state wins (no stand-down there).
-- (void)applyPlatterStateMinimized:(BOOL)minimized offY:(CGFloat)offY reason:(NSString *)reason {
-    UITabBarController *tabs = self.tabBarController;
-    if (!tabs || !tabs.tabBar) return;
-    NSMutableArray<UIView *> *minis = [NSMutableArray array];
-    NSMutableArray<UIView *> *fulls = [NSMutableArray array];
-    NSInteger remaining = 500;
-    [self findPlattersInView:tabs.tabBar tabBarWidth:tabs.tabBar.bounds.size.width
-                   minimized:minis full:fulls remaining:&remaining];
-    if (minis.count == 0 || fulls.count == 0) {
-        if (!self.platterNotFoundLogged) {
-            self.platterNotFoundLogged = YES;
-            [self diagLog:@"PLATTER not found min=%lu full=%lu",
-                (unsigned long)minis.count, (unsigned long)fulls.count];
-        }
-        return;
-    }
-    BOOL miniVisible = NO, fullVisible = NO;
-    for (UIView *v in minis) if (!v.hidden) miniVisible = YES;
-    for (UIView *v in fulls) if (!v.hidden) fullVisible = YES;
-    if (!miniVisible && !fullVisible) return; // both hidden — leave it alone
-    if (miniVisible && fullVisible) {
-        // GHOSTING: both visible at once. The native side is not
-        // keeping them exclusive, so force the desired state.
-        [self switchPlatters:minis fulls:fulls minimized:minimized offY:offY reason:@"ghost"];
-        return;
-    }
-    BOOL currentMinimized = miniVisible; // exactly one visible: mini visible → minimized
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (self.platterStateKnown && now >= self.platterSwitchUntil &&
-        currentMinimized != self.platterMinimizedByPlugin) {
-        // The native side moved the platters on its own — the
-        // wiring is alive again; stand down and let it drive.
-        self.platterWiringBroken = NO;
-        self.platterStateKnown = NO;
-        [self diagLog:@"PLATTER native moved, standing down"];
-        // v1.26 (twelfth pass): align the frames with the state
-        // the native side just chose, so a plugin-shrunk frame
-        // does not linger under native-expanded platters (or
-        // vice versa).
-        [self setPlatterFramesMinimized:currentMinimized minis:minis logPrefix:@"native"];
-        if (!currentMinimized && self.platterTabBarBackgroundHidden) [self hideTabBarBackgroundView:NO];
-        self.platterFrameReapplyStreak = 0;
-        self.platterMinimizedByPlugin = currentMinimized;
-        return;
-    }
-    if (currentMinimized == minimized) {
-        self.platterMinimizedByPlugin = minimized;
-        self.platterStateKnown = YES;
-        return; // already in the desired state
-    }
-    [self switchPlatters:minis fulls:fulls minimized:minimized offY:offY reason:reason];
-}
-
-/// Crossfade the two platters to the desired state (0.25s, the
-/// native minimise animation length; BeginFromCurrentState so a
-/// reversal mid-animation is smooth, AllowUserInteraction so
-/// scrolling is never blocked). hidden flips only in the
-/// completion, guarded by a generation counter so a stale
-/// completion from an older switch cannot override a newer one.
-/// platterSwitchUntil covers the 0.25s window so a heartbeat
-/// tick inside it never mistakes the transition for a native move.
-- (void)switchPlatters:(NSArray<UIView *> *)minis fulls:(NSArray<UIView *> *)fulls
-             minimized:(BOOL)minimized offY:(CGFloat)offY reason:(NSString *)reason {
-    self.platterSwitchGeneration++;
-    NSInteger gen = self.platterSwitchGeneration;
-    self.platterSwitchUntil = CFAbsoluteTimeGetCurrent() + 0.35;
-    NSArray<UIView *> *show = minimized ? minis : fulls;
-    NSArray<UIView *> *hide = minimized ? fulls : minis;
-    for (UIView *v in show) { v.hidden = NO; v.alpha = 0.0; }
-    [self diagLog:@"PLATTER switch to %@ offY=%.0f (%@)",
-        minimized ? @"minimized" : @"expanded", offY, reason];
-    self.platterMinimizedByPlugin = minimized;
-    self.platterStateKnown = YES;
-    // v1.26 (twelfth pass): shrink the tab bar frame to the
-    // capsule too (hidden-states alone leave the 420x83 glass
-    // spanning the full width — 13:12 log). Save the full frames
-    // first (only when currently expanded), then change frames
-    // inside the same 0.25s animation as the alpha crossfade.
-    [self savePlatterFullFramesWithMinis:minis];
-    __weak typeof(self) weakSelf = self;
-    [UIView animateWithDuration:0.25 delay:0
-                        options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
-                     animations:^{
-        for (UIView *v in show) v.alpha = 1.0;
-        for (UIView *v in hide) v.alpha = 0.0;
-        [weakSelf setPlatterFramesMinimized:minimized minis:minis logPrefix:minimized ? @"->min" : @"->exp"];
-    } completion:^(BOOL finished) {
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf) return;
-        if (gen != strongSelf.platterSwitchGeneration) return;
-        for (UIView *v in hide) { v.hidden = YES; v.alpha = 1.0; }
-        for (UIView *v in show) { v.alpha = 1.0; }
-    }];
-}
-
-/// v1.26 (twelfth pass): frame shrink for the platter
-/// minimize. Hidden-states alone leave the UITabBar frame at
-/// 420x83 — its own glass still spans the full width (13:12
-/// log) — so minimising also shrinks the tab bar frame to the
-/// minimised capsule's rect, and the container wrapper with it.
-
-/// Nearest ancestor of the tab bar whose class is the iOS 26
-/// tab-bar container wrapper. Nil when the hierarchy has no
-/// wrapper (then only the tab bar frame is shrunk).
-- (UIView *)platterTabBarWrapperView {
-    UITabBarController *tabs = self.tabBarController;
-    if (!tabs || !tabs.tabBar) return nil;
-    UIView *v = tabs.tabBar.superview;
-    while (v && v != tabs.view) {
-        if ([NSStringFromClass([v class]) hasSuffix:@"TabBarContainerWrapperView"]) return v;
-        v = v.superview;
-    }
-    return nil;
-}
-
-/// Save the full frames once, before the first shrink, so
-/// expanding can restore exactly what was there. Only captures
-/// while the bar is expanded (tab bar at full width); saving a
-/// shrunk frame as "full" would corrupt the restore. Re-saves
-/// when the width changed (rotation moved to a new width).
-/// platterMiniTargetFrame is the capsule rect in tabs.view
-/// coords — stable whatever the tab bar's current frame is, so
-/// the minimise target never drifts if the system resets the
-/// platter frame without resetting the tab bar frame.
-- (void)savePlatterFullFramesWithMinis:(NSArray<UIView *> *)minis {
-    UITabBarController *tabs = self.tabBarController;
-    if (!tabs || !tabs.tabBar || !tabs.tabBar.superview || !tabs.view) return;
-    CGFloat fullW = tabs.tabBar.superview.bounds.size.width;
-    if (tabs.tabBar.frame.size.width < fullW * 0.5) return;
-    if (self.platterTabBarFullFrameKnown &&
-        fabs(self.platterTabBarFullFrame.size.width - tabs.tabBar.frame.size.width) < 1.0) return;
-    self.platterTabBarFullFrame = tabs.tabBar.frame;
-    self.platterTabBarFullFrameKnown = YES;
-    UIView *mini = nil;
-    for (UIView *v in minis) { if (!v.hidden) { mini = v; break; } }
-    if (!mini) mini = minis.firstObject;
-    if (mini) {
-        self.platterMiniFullFrame = mini.frame;
-        self.platterMiniTargetFrame = [tabs.view convertRect:mini.frame fromView:tabs.tabBar];
-        self.platterMiniFrameKnown = YES;
-    }
-    UIView *wrapper = [self platterTabBarWrapperView];
-    if (wrapper) {
-        self.platterWrapperFullFrame = wrapper.frame;
-        self.platterWrapperClipsToBounds = wrapper.clipsToBounds;
-        self.platterWrapperFullFrameKnown = YES;
-    }
-}
-
-/// Set the tab bar / wrapper / minimised-platter frames for the
-/// desired state. No animation here — the caller wraps it in
-/// the 0.25s crossfade (switch) or calls it directly (restore /
-/// heartbeat re-apply). Minimised: tab bar frame = the capsule
-/// rect, mini platter frame = tab bar bounds (0,0,48,48),
-/// wrapper frame = the same rect in tabs.view coords with
-/// clipsToBounds off (the wrapper is a transparent container;
-/// shrinking it must never clip the tab bar). Expanded: restore
-/// the saved full frames. Logs one line when logPrefix is set
-/// and a frame actually changed.
-- (void)setPlatterFramesMinimized:(BOOL)minimized minis:(NSArray<UIView *> *)minis logPrefix:(NSString *)logPrefix {
-    UITabBarController *tabs = self.tabBarController;
-    if (!tabs || !tabs.tabBar || !tabs.tabBar.superview || !tabs.view) return;
-    UIView *mini = nil;
-    for (UIView *v in minis) { if (!v.hidden) { mini = v; break; } }
-    if (!mini) mini = minis.firstObject;
-    UIView *wrapper = [self platterTabBarWrapperView];
-    CGRect beforeTabBar = tabs.tabBar.frame;
-    CGRect beforeWrapper = wrapper ? wrapper.frame : CGRectZero;
-    if (minimized) {
-        if (!mini) return;
-        // Target capsule rect in tabs.view coords: the saved one
-        // (captured while expanded), else the mini's current
-        // rect — valid while the tab bar is full-width, which is
-        // when the maintenance re-apply runs. Converting the
-        // saved (21,7) natural mini frame from a shrunk tab bar
-        // would double the offset, so never do that.
-        CGRect targetInTabsView;
-        if (self.platterMiniFrameKnown) {
-            targetInTabsView = self.platterMiniTargetFrame;
-        } else {
-            targetInTabsView = [tabs.view convertRect:mini.frame fromView:tabs.tabBar];
-        }
-        if (targetInTabsView.size.width <= 0 || targetInTabsView.size.height <= 0) return;
-        tabs.tabBar.frame = [tabs.tabBar.superview convertRect:targetInTabsView fromView:tabs.view];
-        mini.frame = tabs.tabBar.bounds;
-        if (wrapper) {
-            wrapper.frame = [wrapper.superview convertRect:targetInTabsView fromView:tabs.view];
-            wrapper.clipsToBounds = NO;
-        }
-    } else {
-        if (self.platterTabBarFullFrameKnown) tabs.tabBar.frame = self.platterTabBarFullFrame;
-        if (mini && self.platterMiniFrameKnown) mini.frame = self.platterMiniFullFrame;
-        if (wrapper && self.platterWrapperFullFrameKnown) {
-            wrapper.frame = self.platterWrapperFullFrame;
-            wrapper.clipsToBounds = self.platterWrapperClipsToBounds;
-        }
-        // Expanding clears the stuck-frame fallback (background
-        // back on) and the re-apply streak.
-        if (self.platterTabBarBackgroundHidden) [self hideTabBarBackgroundView:NO];
-        self.platterFrameReapplyStreak = 0;
-    }
-    if (logPrefix) {
-        BOOL tabBarMoved = (beforeTabBar.origin.x != tabs.tabBar.frame.origin.x ||
-                            beforeTabBar.origin.y != tabs.tabBar.frame.origin.y ||
-                            beforeTabBar.size.width != tabs.tabBar.frame.size.width ||
-                            beforeTabBar.size.height != tabs.tabBar.frame.size.height);
-        BOOL wrapperMoved = wrapper && (beforeWrapper.origin.x != wrapper.frame.origin.x ||
-                                        beforeWrapper.origin.y != wrapper.frame.origin.y ||
-                                        beforeWrapper.size.width != wrapper.frame.size.width ||
-                                        beforeWrapper.size.height != wrapper.frame.size.height);
-        if (tabBarMoved || wrapperMoved) {
-            [self diagLog:@"PLATTER frame %@ tabBar %@->%@ wrapper %@->%@",
-                logPrefix,
-                [self platterShortFrame:beforeTabBar], [self platterShortFrame:tabs.tabBar.frame],
-                wrapper ? [self platterShortFrame:beforeWrapper] : @"-",
-                wrapper ? [self platterShortFrame:wrapper.frame] : @"-"];
-        }
-    }
-}
-
-/// 1s heartbeat guard (timer, right after updatePlatterMinimize):
-/// while the plugin holds the bar minimised, the system layout
-/// can reset the tab bar frame to full width. Re-apply the
-/// shrunk frame — only when it drifted back to full width,
-/// never a blind write every tick. Skipped while a switch
-/// animation is in flight, and once the background fallback is
-/// in effect. After 3 consecutive re-applies the frame is stuck
-/// (the system forces full width on every layout): hide the tab
-/// bar's own background/glass layer instead, so only the 48x48
-/// capsule shows, and log the actual frames so the next
-/// screenshot shows where it stuck.
-- (void)maintainPlatterFrames {
-    if (![NSThread isMainThread]) return;
-    if (!self.enabled) return;
-    if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
-    if (![self isPortraitInterface]) return;
-    if (!self.platterMinimizedByPlugin || !self.platterStateKnown) return;
-    if (!self.platterWiringBroken) return;
-    if (CFAbsoluteTimeGetCurrent() < self.platterSwitchUntil) return;
-    if (self.platterTabBarBackgroundHidden) return;
-    UITabBarController *tabs = self.tabBarController;
-    if (!tabs || !tabs.tabBar || !tabs.tabBar.superview) return;
-    CGFloat fullW = tabs.tabBar.superview.bounds.size.width;
-    if (tabs.tabBar.frame.size.width < fullW * 0.5) {
-        if (self.platterFrameReapplyStreak > 0) self.platterFrameReapplyStreak = 0;
-        return;
-    }
-    self.platterFrameReapplyStreak++;
-    NSMutableArray<UIView *> *minis = [NSMutableArray array];
-    NSMutableArray<UIView *> *fulls = [NSMutableArray array];
-    NSInteger remaining = 500;
-    [self findPlattersInView:tabs.tabBar tabBarWidth:tabs.tabBar.bounds.size.width
-                   minimized:minis full:fulls remaining:&remaining];
-    NSString *prefix = (self.platterFrameReapplyStreak <= 3)
-        ? [NSString stringWithFormat:@"reapply streak=%ld", (long)self.platterFrameReapplyStreak] : nil;
-    [self setPlatterFramesMinimized:YES minis:minis logPrefix:prefix];
-    if (self.platterFrameReapplyStreak == 3) {
-        UIView *wrapper = [self platterTabBarWrapperView];
-        BOOL hidBg = [self hideTabBarBackgroundView:YES];
-        if (hidBg) self.platterTabBarBackgroundHidden = YES;
-        UIView *mini = minis.firstObject;
-        [self diagLog:@"PLATTER frame stuck tabBar=%@ wrapper=%@ mini=%@ bg=%@",
-            [self platterShortFrame:tabs.tabBar.frame],
-            wrapper ? [self platterShortFrame:wrapper.frame] : @"-",
-            mini ? [self platterShortFrame:mini.frame] : @"-",
-            hidBg ? @"hidden" : @"notfound"];
-    }
-}
-
-/// Hide / unhide the tab bar's own background/glass layer (the
-/// full-width strip that stays visible even when the full
-/// platter is hidden). Recursive bounded walk of the tab bar
-/// subtree, skipping platter subtrees entirely — the capsule's
-/// own glass lives in the platter and is never touched. Returns
-/// whether a background view was found.
-- (BOOL)hideTabBarBackgroundView:(BOOL)hide {
-    UITabBarController *tabs = self.tabBarController;
-    if (!tabs || !tabs.tabBar) return NO;
-    NSInteger remaining = 300;
-    BOOL found = [self hideTabBarBackgroundInView:tabs.tabBar hide:hide remaining:&remaining];
-    if (found) self.platterTabBarBackgroundHidden = hide;
-    return found;
-}
-
-- (BOOL)hideTabBarBackgroundInView:(UIView *)view hide:(BOOL)hide remaining:(NSInteger *)remaining {
-    if (!view || *remaining <= 0) return NO;
-    BOOL found = NO;
-    for (UIView *sub in view.subviews) {
-        if (*remaining <= 0) break;
-        (*remaining)--;
-        NSString *cls = NSStringFromClass([sub class]);
-        if ([cls hasSuffix:@"_UITabBarPlatterView"] ||
-            [cls hasSuffix:@"_UITabBarItemPlatterView"]) continue;
-        if ([cls rangeOfString:@"Background"].location != NSNotFound) {
-            sub.hidden = hide;
-            found = YES;
-            continue;
-        }
-        if ([self hideTabBarBackgroundInView:sub hide:hide remaining:remaining]) found = YES;
-    }
-    return found;
-}
-
-/// Compact "(x,y,w,h)" for the PLATTER frame log lines.
-- (NSString *)platterShortFrame:(CGRect)frame {
-    return [NSString stringWithFormat:@"(%.0f,%.0f,%.0f,%.0f)",
-        frame.origin.x, frame.origin.y, frame.size.width, frame.size.height];
 }
 
 #pragma mark - Orientation (v10: portrait only)
@@ -3337,11 +2695,6 @@ static NSString *CodaShortClassName(Class cls) {
     // (The v8 scrollCollapse subtitle overlay is deleted entirely,
     // so there is no subtitle label to tear down here any more.)
     [self removePluginBar];
-    // v1.26 (ninth pass): put the native platters back to expanded
-    // (minimised capsule hidden, full tab bar visible), so every
-    // style switch / rotation starts from a clean expanded bar.
-    // Only touches the two platters; never calls setTabBarHidden.
-    [self restorePlattersToExpanded];
 }
 
 #pragma mark - Safari style
@@ -4272,16 +3625,6 @@ static NSString *CodaShortClassName(Class cls) {
         // the ghosting). Read-only; the collapse itself is still
         // the native minimise, exactly as in v1.25.
         [strongSelf diagLogScrollHeartbeat];
-        // v1.26 (ninth pass): native-platter minimize for
-        // scroll-collapse. After a background return the SwiftUI
-        // wiring is dead; switch the two native platters by
-        // scroll direction (1s heartbeat offset — no new timer,
-        // no setTabBarHidden, no tab switch).
-        [strongSelf updatePlatterMinimize];
-        // v1.26 (twelfth pass): keep the shrunk tab bar frame in
-        // force while plugin-minimised — the system layout can
-        // reset it to full width; re-apply only when it drifted.
-        [strongSelf maintainPlatterFrames];
         // v10 heartbeat guards: orientation change (rotation),
         // the Safari bar staying in force, and a leaked bar row
         // in a non-Safari style being torn down.
@@ -4289,17 +3632,6 @@ static NSString *CodaShortClassName(Class cls) {
         [strongSelf maintainSafariBar];
         [strongSelf removeLeakedPluginBarIfNeeded];
     }];
-    // v1.26 (eleventh pass): this 1s timer must ALSO fire while
-    // the user is dragging. scheduledTimer puts it in the DEFAULT
-    // mode only, so during a drag (the run loop is in tracking
-    // mode) neither the heartbeat nor the platter driver runs —
-    // the plugin never sees the scroll at all. This file's own
-    // v6 note diagnosed the same failure for the old 0.1s timer
-    // ("never fired while the user was dragging ... a slow drag
-    // never hid the tab bar"); the CommonModes change was lost
-    // in a later revert to v1.25. Same timer, same 1s interval —
-    // it just also fires in tracking mode.
-    [[NSRunLoop mainRunLoop] addTimer:self.settingsEntryTimer forMode:NSRunLoopCommonModes];
 }
 
 /// v15 nav-bar fallback (see refreshSettingsEntryButton): the

@@ -2,6 +2,19 @@
 
 目标：官方 Coda（已在 0.1.6-beta1 和 0.1.6-beta3 上验证），最低 iOS 16.0；只认主程序可执行文件名 `CodaIOS`，不认 bundle ID 和版本号。不越狱：dylib 在打包时注入 IPA，安装时整个包重新签名（AltStore/SideStore）。
 
+## v1.26（第十三次重做，2026-12-10）：换思路——切后台回来自动点一下当前 tab 按钮；日志加开关和复制到剪贴板
+
+**底子：第八版（`5ee41cba`，v1.25 + 诊断日志）。** 第九版 `d72a5c2`（platter 切换）、第十版 `b29defd`（platter 类名）、第十一版 `f6322c8`（scroll view 跟踪）、第十二版 `4ef0fb53`（frame 缩放）这条线全部作废——第十二版主人也测了，还是不行。这一版不带回第九到第十二版的任何东西，也不碰 Safari。
+
+**为什么换思路（主人 13:34 的原话）：** “还是不行，你换个思路吧，重新在v1.25的基础上改，滚动收缩样式时，切后台回来的时候，系统自动点击一下当前所属的底栏按钮，比如在搜索就点搜索，在推荐就点推荐，以达到点底部刷新的作用”。她早就发现：切后台回来后点一下三个底部按钮中的任意一个，收缩就恢复了——点 tab 会走一次正常的选中/外观回调，接线就接回来了。之前十二版都在修“接线为什么断”，这一版直接复现“点一下”本身。
+
+**这一版只做三件事：**
+1. **切后台回来自动点一下当前 tab 按钮（只在滚动收缩样式）：** 监听 `UIApplicationWillEnterForegroundNotification`（沿用第八版的去重：1 秒内重复通知只算一次），0.4 秒后（等 UI 回来）找 UITabBar 里当前选中的那个 `_UITabButton`（按 x 排序，index == selectedIndex；48x48 的最小化胶囊按钮不算，只认 130pt 宽的三个真按钮），`sendActionsForControlEvents:UIControlEventTouchUpInside` 走正常点按路径；按钮没有 target 时 fallback 调 tab 栏 delegate 的 `tabBar:didSelectItem:`（还是同一个 tab）。**只点当前已经选中的那个 tab，不离开当前 tab**——第七版“切到别的 tab 再切回来”是另一个做法，失败了而且更糟。只在滚动收缩样式 + 竖屏时触发；原始版本和 Safari 风格不触发；有弹窗（播放页、设置页…）盖在上面时不点。每次切后台回来只点一次，记一行日志（`FG auto-tap tab sel=0 推荐`）。副作用如实说明：这一点就和主人自己点一下底部按钮完全一样——如果 Coda 里点当前 tab 本来会滚回顶部/刷新，那这一点也会这样；主人要的就是“点底部刷新的作用”，所以这是符合她要求的，不是 bug。
+2. **诊断日志加一个开关：** 插件设置页“诊断日志”那一节多一行“诊断日志”+ UISwitch，默认开，状态存 `NSUserDefaults`（`CodaTweakDiagLogEnabled`），重启还在。关掉后不再记新日志行，已有的内容留着不动；再打开就继续记。
+3. **日志清空和复制到剪贴板：** “清空诊断日志”按钮留着（移到第 3 行）。新加一行按钮，标题就叫“复制到剪贴板”（主人纠正过的名字，不要写“导出”），点一下把当前**全部**日志文本（不只是页面上显示的最近 40 行）复制到系统剪贴板（`UIPasteboard generalPasteboard`），标题短暂变成“已复制”约 1.5 秒，并记一行 `LOG copied to clipboard`。不是写文件，不是分享弹窗，不是发邮件。
+
+**没带回来的：** platter 切换、platter 类名匹配改动、scroll view 候选跟踪、frame 缩放、appearance cycle、0.12 秒异步重试、方法枚举、切 tab 回放、layout pass、待处理点按、`setTabBarHidden` 模拟收缩，全部不要。
+
 ## v1.26（第十二次重做，2026-12-10）：只修 frame——platter 切了，tab 栏 frame 没缩
 
 **底子：第十一版（`f6322c8`）。** scroll view 跟踪和 platter 匹配都已经对了，别再动它们；只修 frame。Safari 一行没动。
