@@ -729,6 +729,21 @@
 //  "底栏样式"); the section header above the picker stays "底栏样式".
 //  The Safari caption gained "，左右滑动切歌". The plugin version
 //  is now called v1.25.
+//  v1.26 — FIFTH PASS (from v1.25; the fourth redo ba015d25 is NOT
+//  the base — its appearance cycle and 0.12s async retry are
+//  excluded, see the reveal comment). Carried back from ba015d25:
+//  the diagnostic log + the relaxed locator tier (the only two
+//  things the 08:50 logs proved useful). Safari fixes: sync reveal
+//  uses the cached accessory first (content → geometry → relaxed),
+//  the user's tap point is never a press point (it sits on the
+//  探索 tab — 2026-12-10 09:11), every trigger is track-area
+//  guarded (never press a tab/transport button), the relaxed /
+//  geometry locators refuse tab-bar containers, and a 0.35s verify
+//  logs whether Now Playing actually opened. Scroll-collapse:
+//  heartbeat logs every tick for 10s after a foreground return
+//  (offset + getter + tabBarHidden + tabBarFrame), a getter RESET
+//  2->1 detector, and a 1s foreground-notification dedupe. No
+//  appearance cycle, no async retry, no manual tab-bar hiding.
 //  Playback addresses are resolved at runtime, in this order:
 //   1. Look up the four PlayerService symbols in the running binary's
 //      own Mach-O symbol table (LC_SYMTAB; the binary is not stripped,
@@ -1396,6 +1411,21 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 // view that was already invisible.
 @property (nonatomic, strong) NSMutableArray<UIView *> *hiddenBottomViews;
 @property (nonatomic, copy) NSString *currentStyle;
+// v1.26 (fifth pass, from v1.25): diagnostic log (ring buffer, 120
+// lines) and scroll-collapse tracking state. diagStartTime is the
+// install time; timestamps are seconds since install.
+// lastForegroundReturnTime is when the app last came to the
+// foreground (CFAbsoluteTime); the heartbeat logs every tick for
+// 10s after it, so one scroll test after a background return is
+// fully visible in the log.
+@property (nonatomic, strong) NSMutableArray<NSString *> *diagLogLines;
+@property (nonatomic, assign) CFAbsoluteTime diagStartTime;
+@property (nonatomic, assign) CFAbsoluteTime lastForegroundReturnTime;
+@property (nonatomic, assign) BOOL foregroundObserverInstalled;
+@property (nonatomic, assign) NSInteger lastDiagSelectedIndex;
+@property (nonatomic, assign) NSInteger lastDiagGetter;
+@property (nonatomic, assign) NSUInteger lastDiagTabsAddress;
+@property (nonatomic, assign) NSUInteger lastDiagScrollAddress;
 @property (nonatomic, strong) NSTimer *nowPlayingTimer;
 @property (nonatomic, strong) NSTimer *installRetryTimer;
 @property (nonatomic, assign) NSInteger installRetryCount;
@@ -1446,6 +1476,31 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 - (void)applyCurrentStyle;
 - (NSString *)readStyle;
 - (void)setStyle:(NSString *)style;
+// v1.26 forward declarations (defined below their callers).
+- (void)diagLog:(NSString *)format, ...;
+- (NSString *)diagLogText;
+- (void)diagLogBottomZoneDump;
+- (CGRect)untransformedFrameOfView:(UIView *)view inContainer:(UIView *)container;
+- (BOOL)subtreeContainsControlOrTapGesture:(UIView *)view;
+- (BOOL)subtreeContainsTabBar:(UIView *)view;
+- (void)scheduleNowPlayingVerify;
+- (BOOL)fireGestureRecognizer:(UIGestureRecognizer *)gr;
+- (BOOL)fireTapGestureInView:(UIView *)view;
+- (BOOL)openNowPlayingViaHitTest;
+- (BOOL)openNowPlayingViaTapGesture;
+- (BOOL)openNowPlayingViaWidestAccessoryButton;
+- (id)findNowPlayingTrackElement;
+- (BOOL)revealTriggerOnAccessory:(UIView *)accessory window:(UIWindow *)window trackRect:(CGRect)trackRect;
+- (UIView *)locateAccessoryByRelaxedGeometryInView:(UIView *)container;
+// v1.26 trigger helpers (defined before the reveal).
+- (CGRect)trackRectForWindow:(UIWindow *)window tabs:(UITabBarController *)tabs;
+- (BOOL)controlCenter:(UIControl *)control isInTrackRect:(CGRect)trackRect window:(UIWindow *)window;
+- (void)logPressedControl:(UIControl *)control route:(NSString *)route window:(UIWindow *)window;
+- (void)logFiredTapGestureOnView:(UIView *)view route:(NSString *)route;
+- (BOOL)fireTapFromHitView:(UIView *)hit window:(UIWindow *)window trackRect:(CGRect)trackRect route:(NSString *)route;
+- (NSArray<NSValue *> *)accessoryZonePointsForTabs:(UITabBarController *)tabs window:(UIWindow *)window tabBarFrame:(CGRect *)outTabBarFrame tabBarSane:(BOOL *)outSane;
+- (BOOL)openNowPlayingViaPositionAtPoint:(CGPoint)pointInWindow tabs:(UITabBarController *)tabs window:(UIWindow *)window;
+- (BOOL)openNowPlayingViaPositionManualAtPoint:(CGPoint)pointInWindow tabs:(UITabBarController *)tabs window:(UIWindow *)window;
 
 @end
 
@@ -1454,12 +1509,13 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 /// The plugin's own settings page, opened from the "x插件" entry in
 /// Coda's Settings page (pushed onto the Settings navigation stack).
 /// It mirrors the fork's Settings > 杂项 > 底栏样式
-/// section exactly: title "CodaTweak v1.25" (v1.25: renamed from
-/// "底栏样式" so the plugin version is visible), a segmented picker
+/// section exactly: title "CodaTweak v1.26" (v1.26: renamed from
+/// "CodaTweak v1.25" so the plugin version is visible), a segmented picker
 /// 原始版本 / 滚动收缩 / Safari 风格, and the caption
 /// "Safari 风格：竖屏底栏收成小胶囊，左推荐、右音乐库，中间上划进探索，左右滑动切歌".
 /// The section header above the picker stays "底栏样式" — only the
-/// page title was renamed.
+/// page title was renamed. Below the picker is a second section,
+/// "诊断日志" (v1.26): the last 40 log lines plus a "清空诊断日志" row.
 /// Switching to Safari shows the same confirmation dialog as the
 /// fork: title "Safari 风格底栏", message "向上滑动播放胶囊进入探索页",
 /// buttons "确认开启" / "取消" (cancel keeps the previous style).
@@ -1476,13 +1532,15 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v1.25";
+    self.title = @"CodaTweak v1.26";
     return self;
 }
 
 - (void)viewDidLoad {
     [super viewDidLoad];
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaStyleCell"];
+    [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaDiagCell"];
+    [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"CodaDiagClearCell"];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -1509,19 +1567,54 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 
 #pragma mark - Table
 
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 1; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 2; }
 
-- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return 1; }
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    return section == 0 ? 1 : 2;
+}
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    return @"底栏样式";
+    return section == 0 ? @"底栏样式" : @"诊断日志";
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    return @"Safari 风格：竖屏底栏收成小胶囊，左推荐、右音乐库，中间上划进探索，左右滑动切歌";
+    if (section == 0) {
+        return @"Safari 风格：竖屏底栏收成小胶囊，左推荐、右音乐库，中间上划进探索，左右滑动切歌";
+    }
+    return @"切后台回来、点胶囊后，打开这里截图发给开发者。点下面一行清空日志。";
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section == 1) {
+        if (indexPath.row == 0) {
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaDiagCell" forIndexPath:indexPath];
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            UILabel *label = (UILabel *)[cell.contentView viewWithTag:9001];
+            if (!label) {
+                label = [[UILabel alloc] init];
+                label.tag = 9001;
+                label.numberOfLines = 0;
+                label.font = [UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightRegular];
+                label.textColor = [UIColor secondaryLabelColor];
+                label.translatesAutoresizingMaskIntoConstraints = NO;
+                [cell.contentView addSubview:label];
+                [NSLayoutConstraint activateConstraints:@[
+                    [label.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16],
+                    [label.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16],
+                    [label.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:8],
+                    [label.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-8],
+                ]];
+            }
+            label.text = [[CodaTweakManager sharedManager] diagLogText];
+            return cell;
+        }
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaDiagClearCell" forIndexPath:indexPath];
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        cell.textLabel.text = @"清空诊断日志";
+        cell.textLabel.textAlignment = NSTextAlignmentCenter;
+        cell.textLabel.textColor = [UIColor systemRedColor];
+        return cell;
+    }
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CodaStyleCell" forIndexPath:indexPath];
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
     if (!self.styleSegmentedControl) {
@@ -1546,7 +1639,24 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 }
 
 - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section == 0) return 56;
+    if (indexPath.row == 0) return UITableViewAutomaticDimension;
+    return 44;
+}
+
+- (CGFloat)tableView:(UITableView *)tableView estimatedHeightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section == 1 && indexPath.row == 0) return 300;
     return 56;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.section == 1 && indexPath.row == 1) {
+        CodaTweakManager *manager = [CodaTweakManager sharedManager];
+        [manager.diagLogLines removeAllObjects];
+        [manager diagLog:@"LOG cleared by user"];
+        [tableView reloadSections:[NSIndexSet indexSetWithIndex:1] withRowAnimation:UITableViewRowAnimationNone];
+    }
 }
 
 #pragma mark - Style change
@@ -1594,8 +1704,45 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     dispatch_once(&onceToken, ^{
         manager = [[CodaTweakManager alloc] init];
         manager.currentStyle = kStyleSafari;
+        manager.diagLogLines = [NSMutableArray array];
+        manager.diagStartTime = CFAbsoluteTimeGetCurrent();
+        manager.lastDiagSelectedIndex = -1;
+        manager.lastDiagGetter = -99;
+        [manager installForegroundObserver];
     });
     return manager;
+}
+
+/// v1.26: foreground-return timestamp for the heartbeat log.
+/// Only WillEnterForeground is observed (one fire per return;
+/// DidBecomeActive would double it). The handler only records the
+/// time and logs one line — NO rewire, NO appearance cycle, NO
+/// value toggle: the v1.26 logs proved toggling the behaviour
+/// value does not re-establish the minimise wiring, and the
+/// appearance cycle is excluded this pass (unproven, possibly the
+/// cause of "worse than v1.25"). The timestamp exists so the
+/// heartbeat can log every tick for 10s after a return, making
+/// one scroll test fully visible in the log.
+- (void)installForegroundObserver {
+    if (self.foregroundObserverInstalled) return;
+    self.foregroundObserverInstalled = YES;
+    __weak typeof(self) weakSelf = self;
+    [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationWillEnterForegroundNotification
+                                                      object:nil
+                                                       queue:[NSOperationQueue mainQueue]
+                                                  usingBlock:^(NSNotification *note) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf.enabled) return;
+        // Dedupe: the foreground notification can fire twice
+        // within ~0.3s (WillEnterForeground + DidBecomeActive both
+        // arrive per return — the 08:50 log showed two FG lines
+        // 0.3s apart driving two rewires). Ignore a repeat within
+        // 1s so the 10s heartbeat window is not restarted and the
+        // log is not filled with duplicate windows.
+        if (CFAbsoluteTimeGetCurrent() - strongSelf.lastForegroundReturnTime < 1.0) return;
+        strongSelf.lastForegroundReturnTime = CFAbsoluteTimeGetCurrent();
+        [strongSelf diagLog:@"FG notification received"];
+    }];
 }
 
 #pragma mark - Gates
@@ -1772,6 +1919,147 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     }
 }
 
+#pragma mark - Diagnostic log (v1.26)
+
+/// v1.26 diagnostic log: timestamped ring buffer (120 lines).
+/// Main thread only (every call site is main). Cheap: one string
+/// format + array append per event; the heartbeat only logs on
+/// change (plus every tick for 10s after a foreground return),
+/// and a capsule tap is a few lines (TAP + reveal + outcome +
+/// verify), so the 40-line settings viewer holds several taps.
+- (void)diagLog:(NSString *)format, ... {
+    if (![NSThread isMainThread]) return;
+    va_list args;
+    va_start(args, format);
+    NSString *msg = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    if (!self.diagLogLines) self.diagLogLines = [NSMutableArray array];
+    if (self.diagStartTime == 0) self.diagStartTime = CFAbsoluteTimeGetCurrent();
+    NSTimeInterval t = CFAbsoluteTimeGetCurrent() - self.diagStartTime;
+    [self.diagLogLines addObject:[NSString stringWithFormat:@"[+%05.1fs] %@", t, msg]];
+    while (self.diagLogLines.count > 120) [self.diagLogLines removeObjectAtIndex:0];
+}
+
+/// Last 40 log lines for the settings-page viewer.
+- (NSString *)diagLogText {
+    NSArray<NSString *> *lines = self.diagLogLines ?: @[];
+    if (lines.count == 0) return @"（暂无日志）";
+    NSUInteger from = lines.count > 40 ? lines.count - 40 : 0;
+    return [[lines subarrayWithRange:NSMakeRange(from, lines.count - from)] componentsJoinedByString:@"\n"];
+}
+
+/// v1.26: the main VERTICAL scroll view of the currently selected
+/// tab — the one UIKit's tabBarMinimizeBehavior tracks. Walks the
+/// selected view controller's view subtree (bounded, 2000 nodes)
+/// and returns the first UIScrollView that is actually scrollable
+/// vertically (content taller than bounds by > 20pt), in a window,
+/// with non-zero bounds. Horizontal shelves (content taller by
+/// ~0) are excluded by the same test. Returns nil when the tab
+/// has no vertical scroller (or the hierarchy is not ready).
+/// Used ONLY to track identity (did SwiftUI rebuild the content?)
+/// and for the diagnostic log — never to hide anything.
+- (UIScrollView *)mainScrollViewForSelectedTab {
+    UITabBarController *tabs = self.tabBarController;
+    UIViewController *selected = tabs.selectedViewController;
+    if (!selected || !selected.view) return nil;
+    NSInteger remaining = 2000;
+    return [self mainScrollViewInView:selected.view remaining:&remaining];
+}
+
+- (UIScrollView *)mainScrollViewInView:(UIView *)view remaining:(NSInteger *)remaining {
+    if (!view || *remaining <= 0) return nil;
+    for (UIView *sub in view.subviews) {
+        if (*remaining <= 0) return nil;
+        (*remaining)--;
+        if ([sub isKindOfClass:[UIScrollView class]]) {
+            UIScrollView *sv = (UIScrollView *)sub;
+            if (sv.window && sv.bounds.size.width > 0 && sv.bounds.size.height > 0 &&
+                sv.contentSize.height > sv.bounds.size.height + 20.0) {
+                return sv;
+            }
+            // A horizontal shelf is still a scroll view, but it is
+            // not the tracked one — do not descend into it either
+            // (its cells are not the page's main scroller).
+            continue;
+        }
+        UIScrollView *found = [self mainScrollViewInView:sub remaining:remaining];
+        if (found) return found;
+    }
+    return nil;
+}
+
+/// v1.26: re-find the tab bar controller from the key window and
+/// accept it ONLY when its view is actually in a window. After a
+/// background return SwiftUI can re-host the TabView, so the cached
+/// reference may point at a detached instance — setting behaviour
+/// on it is a silent no-op. When no live controller is found the
+/// old cache is kept; returns YES only when self.tabBarController
+/// is a live, windowed controller.
+- (BOOL)refreshTabBarController {
+    UIWindow *key = [self keyWindow];
+    UITabBarController *tabs = nil;
+    if (key.rootViewController) {
+        tabs = [[self class] tabBarControllerIn:key.rootViewController];
+    }
+    if (tabs && tabs.view.window) {
+        self.tabBarController = tabs;
+        return YES;
+    }
+    return self.tabBarController && self.tabBarController.view.window;
+}
+
+/// v1.26: bottom-zone hierarchy dump, for a failed capsule tap.
+/// Walks tabs.view (bounded, 3000 nodes) and logs up to 10 views
+/// whose frame sits in the bottom 130pt (the tab bar + accessory
+/// zone): class, size, y, hidden, alpha, and whether the subtree
+/// holds something tappable. This is the ground truth for the
+/// next round: it shows whether the accessory exists at all on
+/// cold start, and what it looks like if it does. Only called
+/// when a tap has already failed, so a healthy run stays quiet.
+- (void)diagLogBottomZoneDump {
+    UITabBarController *tabs = self.tabBarController;
+    UIView *container = tabs ? tabs.view : nil;
+    if (!container || container.bounds.size.height <= 0) {
+        [self diagLog:@"DUMP no container"];
+        return;
+    }
+    CGFloat containerHeight = container.bounds.size.height;
+    NSInteger remaining = 3000;
+    NSInteger logged = 0;
+    NSInteger walked = 0;
+    [self diagLogBottomZoneDumpInView:container topContainer:container
+        containerHeight:containerHeight remaining:&remaining
+        logged:&logged walked:&walked];
+    [self diagLog:@"DUMP done walked=%ld shown=%ld tabBarHidden=%d",
+        (long)walked, (long)logged, (int)CodaIsTabBarHidden(tabs)];
+}
+
+- (void)diagLogBottomZoneDumpInView:(UIView *)view topContainer:(UIView *)topContainer
+    containerHeight:(CGFloat)containerHeight remaining:(NSInteger *)remaining
+    logged:(NSInteger *)logged walked:(NSInteger *)walked {
+    if (!view || *remaining <= 0 || *logged >= 10) return;
+    for (UIView *sub in view.subviews) {
+        if (*remaining <= 0 || *logged >= 10) return;
+        (*remaining)--;
+        (*walked)++;
+        if ([sub isKindOfClass:[UIScrollView class]]) continue;
+        CGRect frame = [self untransformedFrameOfView:sub inContainer:topContainer];
+        CGFloat bottomGap = containerHeight - CGRectGetMaxY(frame);
+        BOOL inZone = (bottomGap >= -1.0 && bottomGap <= 130.0 &&
+                       frame.size.height >= 1.0);
+        if (inZone) {
+            BOOL tappable = [self subtreeContainsControlOrTapGesture:sub];
+            [self diagLog:@"DUMP %@ (%.0fx%.0f @y=%.0f) hid=%d a=%.1f ctl=%d",
+                NSStringFromClass([sub class]), frame.size.width, frame.size.height,
+                CGRectGetMinY(frame), (int)sub.hidden, sub.alpha, (int)tappable];
+            (*logged)++;
+        }
+        [self diagLogBottomZoneDumpInView:sub topContainer:topContainer
+            containerHeight:containerHeight remaining:remaining
+            logged:logged walked:walked];
+    }
+}
+
 #pragma mark - scrollCollapse maintenance (v8)
 
 /// Keep .onScrollDown in force while the style is scrollCollapse
@@ -1792,9 +2080,56 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     if (![[self readStyle] isEqualToString:kStyleScrollCollapse]) return;
     // v10: portrait only — never re-assert .onScrollDown in landscape.
     if (![self isPortraitInterface]) return;
+    if (![self refreshTabBarController]) return;
     NSInteger current = CodaGetTabBarMinimizeBehavior(self.tabBarController);
     if (current != 2) {
         CodaSetTabBarMinimizeBehavior(self.tabBarController, 2); // OnScrollDown
+    }
+    // v1.26: heartbeat logging. The 08:50 log proved the value
+    // toggle does NOT re-establish the minimise wiring (getter 2,
+    // scroll view scrolled 362pt, bar never collapsed), so this
+    // log is the evidence collector, not a fix: it records the
+    // controller pointer, getter, selected tab, main scroll view
+    // pointer, scroll offset, and tab bar frame. For 10s after a
+    // foreground return it logs EVERY heartbeat tick (a scroll
+    // test in that window is then fully visible — the 08:50
+    // screenshot had no heartbeat lines at all, so the appearance
+    // cycle could not be proven to work); afterwards it logs only
+    // on change, so a healthy run stays quiet. No appearance
+    // cycle, no value toggle ladder, no manual hiding — the
+    // collapse stays the native minimise, exactly as in v1.25.
+    NSInteger getter = CodaGetTabBarMinimizeBehavior(self.tabBarController);
+    NSInteger selected = self.tabBarController.selectedIndex;
+    UIScrollView *scroll = [self mainScrollViewForSelectedTab];
+    NSUInteger scrollAddr = (NSUInteger)scroll;
+    NSUInteger tabsAddr = (NSUInteger)self.tabBarController;
+    CGRect tabBarFrame = self.tabBarController.tabBar.frame;
+    BOOL tabBarHidden = CodaIsTabBarHidden(self.tabBarController);
+    // v1.26: the getter RESET detector. The 08:50 log showed the
+    // getter going 1->2 twice in 18s — something (Coda's own code,
+    // a SwiftUI re-render, a scroll event) writes it back to 1
+    // between rewires, and re-setting it does not fix the wiring.
+    // The plugin cannot hook UIKit's setter, so the evidence is
+    // TIMING: log the moment the getter drops 2->1 with the scroll
+    // offset, tab bar hidden state and frame, so the next log shows
+    // whether the reset follows a foreground return, a scroll, or
+    // a tab switch.
+    if (self.lastDiagGetter == 2 && getter == 1) {
+        [self diagLog:@"HB getter RESET 2->1 sel=%ld offY=%.0f hid=%d tabBarY=%.0f tabBarH=%.0f",
+            (long)selected, scroll.contentOffset.y, (int)tabBarHidden,
+            tabBarFrame.origin.y, tabBarFrame.size.height];
+    }
+    BOOL inFgWindow = (self.lastForegroundReturnTime > 0 &&
+        (CFAbsoluteTimeGetCurrent() - self.lastForegroundReturnTime) <= 10.0);
+    if (inFgWindow || tabsAddr != self.lastDiagTabsAddress || getter != self.lastDiagGetter ||
+        selected != self.lastDiagSelectedIndex || scrollAddr != self.lastDiagScrollAddress) {
+        [self diagLog:@"HB tabs=%p getter=%ld sel=%ld scroll=%p offY=%.0f tabBarY=%.0f tabBarH=%.0f hid=%d",
+            self.tabBarController, (long)getter, (long)selected, scroll, scroll.contentOffset.y,
+            tabBarFrame.origin.y, tabBarFrame.size.height, (int)tabBarHidden];
+        self.lastDiagTabsAddress = tabsAddr;
+        self.lastDiagGetter = getter;
+        self.lastDiagSelectedIndex = selected;
+        self.lastDiagScrollAddress = scrollAddr;
     }
 }
 
@@ -2181,11 +2516,100 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         // tab bar — its background matches the geometry.
         if ([sub isKindOfClass:[UITabBar class]]) continue;
         if ([self viewLooksLikeAccessoryGeometry:sub inContainer:topContainer] &&
-            [self subtreeContainsControlOrTapGesture:sub]) return sub;
+            [self subtreeContainsControlOrTapGesture:sub] &&
+            ![self subtreeContainsTabBar:sub]) return sub;
         UIView *deeper = [self locateAccessoryByGeometryFromView:sub topContainer:topContainer includeHidden:includeHidden];
         if (deeper) return deeper;
     }
     return nil;
+}
+
+/// v1.26: does this view's subtree contain a UITabBar? A view that
+/// contains the tab bar is a CONTAINER (e.g., the TabView's hosting
+/// view holding both the accessory and the tab bar), never the
+/// accessory itself. The 08:50 log + the new "tap goes to 探索"
+/// symptom prove the relaxed locator was returning such a wrapper:
+/// the strict tiers (height 30–80) all failed while relaxed
+/// (height ≤160) succeeded, so the found view is taller than the
+/// accessory — and a tall bottom-anchored view necessarily spans
+/// the tab bar. Using the user's tap point inside that wrapper
+/// hit-tested the 探索 tab button. Excluding tab-bar containers
+/// from the geometry/relaxed tiers is the primary fix; the
+/// track-area guard in the trigger is the second layer.
+- (BOOL)subtreeContainsTabBar:(UIView *)view {
+    if (!view) return NO;
+    NSInteger budget = 300;
+    return [self subtreeContainsTabBar:view remaining:&budget];
+}
+
+- (BOOL)subtreeContainsTabBar:(UIView *)view remaining:(NSInteger *)remaining {
+    if (!view || *remaining <= 0) return NO;
+    (*remaining)--;
+    if ([view isKindOfClass:[UITabBar class]]) return YES;
+    for (UIView *sub in view.subviews) {
+        if ([self subtreeContainsTabBar:sub remaining:remaining]) return YES;
+    }
+    return NO;
+}
+
+/// v1.26: RELAXED-geometry accessory locate — the tier that proved
+/// it can find the accessory on cold start (08:50 log: async
+/// retry `locate=relaxed acc=0x10f838380`, after content and
+/// geometry both failed). The strict geometry tier requires height
+/// 30–80pt; the cold-start accessory is outside that range (its
+/// height is what the strict tiers reject — the log proves content
+/// AND geometry both fail while relaxed succeeds, and the only
+/// material difference between the geometry and relaxed tiers is
+/// the height window). Relaxed keeps the same safety checks —
+/// bottom-anchored, ≥50% wide, never inside the tab bar subtree,
+/// subtree must contain a UIControl or tap gesture — but allows
+/// any height up to 160pt (the same ceiling as the v17 bottom
+/// sweep, which hides the same bottom chrome). It is the LAST
+/// tier (content → geometry → relaxed) so a fully-rendered
+/// accessory is still found by the strict tiers first. Used by
+/// the sync reveal and by ensureAccessoryView (routes 1–4), never
+/// by playback control: a wrong view there would press the wrong
+/// button. The reveal logs the tier + the found view's class and
+/// geometry, so the next log proves WHAT relaxed actually found
+/// (accessory itself, or a taller wrapper around it).
+- (UIView *)locateAccessoryByRelaxedGeometryInView:(UIView *)container {
+    if (!container || container.bounds.size.height <= 0) return nil;
+    UIView *found = [self locateAccessoryByRelaxedGeometryFromView:container topContainer:container includeHidden:NO];
+    if (found) return found;
+    return [self locateAccessoryByRelaxedGeometryFromView:container topContainer:container includeHidden:YES];
+}
+
+- (UIView *)locateAccessoryByRelaxedGeometryFromView:(UIView *)view topContainer:(UIView *)topContainer includeHidden:(BOOL)includeHidden {
+    for (UIView *sub in view.subviews) {
+        if (!includeHidden && sub.hidden) continue;
+        if ([sub isKindOfClass:[UITabBar class]]) continue;
+        if ([sub isKindOfClass:[UIScrollView class]]) continue;
+        if ([self viewLooksLikeAccessoryRelaxedGeometry:sub inContainer:topContainer] &&
+            [self subtreeContainsControlOrTapGesture:sub] &&
+            ![self subtreeContainsTabBar:sub]) return sub;
+        UIView *deeper = [self locateAccessoryByRelaxedGeometryFromView:sub topContainer:topContainer includeHidden:includeHidden];
+        if (deeper) return deeper;
+    }
+    return nil;
+}
+
+/// Relaxed geometry: same bottom-anchored / wide rules as the
+/// strict geometry tier, but height 1–160pt instead of 30–80pt.
+/// The 160pt ceiling matches the v17 bottom sweep; the 1pt floor
+/// keeps a collapsed empty bar in range. A full-size content
+/// container is still excluded, and the tab bar itself is never
+/// a match.
+- (BOOL)viewLooksLikeAccessoryRelaxedGeometry:(UIView *)view inContainer:(UIView *)container {
+    if ([view isKindOfClass:[UITabBar class]]) return NO;
+    if (fabs(view.bounds.size.width - container.bounds.size.width) < 1.0 &&
+        fabs(view.bounds.size.height - container.bounds.size.height) < 1.0) return NO;
+    CGRect frame = [self untransformedFrameOfView:view inContainer:container];
+    CGFloat containerHeight = container.bounds.size.height;
+    CGFloat bottomGap = containerHeight - CGRectGetMaxY(frame);
+    if (bottomGap < -1.0 || bottomGap > 110.0) return NO;
+    if (frame.size.height < 1.0 || frame.size.height > 160.0) return NO;
+    if (frame.size.width < container.bounds.size.width * 0.5) return NO;
+    return YES;
 }
 
 /// Bounded subtree search for something tappable: a UIControl or a
@@ -2671,6 +3095,12 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
     UIView *capsule = self.middleCapsule;
     if (!capsule || !capsule.window) return;
     CGPoint pointInWindow = [tap locationInView:capsule.window];
+    // v1.26: ONE log line per tap (the third redo logged four,
+    // which flooded the 40-line viewer). The outcome is logged
+    // by the reveal / openNowPlayingAtPoint, and the verify line
+    // 0.35s later says whether Now Playing actually opened.
+    [self diagLog:@"TAP capsule fired at (%.0f,%.0f) style=%@ acc=%p",
+        pointInWindow.x, pointInWindow.y, [self readStyle], self.accessoryView];
     [self openNowPlayingAtPoint:pointInWindow];
 }
 
@@ -2898,9 +3328,15 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
 - (void)startSettingsEntryTimer {
     if (self.settingsEntryTimer) return;
     __weak typeof(self) weakSelf = self;
-    self.settingsEntryTimer = [NSTimer scheduledTimerWithTimeInterval:1.0
-                                                              repeats:YES
-                                                                block:^(NSTimer *timer) {
+    // v1.26: CommonModes, not the default mode — a default-mode
+    // timer pauses while the user drags a scroll view (the run loop
+    // is in UITrackingRunLoopMode), so the heartbeat could not log
+    // the four scroll items (offset + getter + tab bar hidden +
+    // tab bar frame) DURING a scroll test. CommonModes fires during
+    // dragging too; the work is the same idempotent maintenance.
+    self.settingsEntryTimer = [NSTimer timerWithTimeInterval:1.0
+                                                     repeats:YES
+                                                       block:^(NSTimer *timer) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) { [timer invalidate]; return; }
         [strongSelf refreshSettingsEntryButton];
@@ -2917,6 +3353,7 @@ static BOOL CodaIsTabBarHidden(UITabBarController *tabs) {
         [strongSelf maintainSafariBar];
         [strongSelf removeLeakedPluginBarIfNeeded];
     }];
+    [[NSRunLoop mainRunLoop] addTimer:self.settingsEntryTimer forMode:NSRunLoopCommonModes];
 }
 
 /// v15 nav-bar fallback (see refreshSettingsEntryButton): the
@@ -3540,14 +3977,34 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 ///  UIKit's real hitTest — the real front-to-back order — instead
 ///  of hit-testing the accessory's own subtree. The older routes
 ///  remain as fallbacks.
+///  v1.26: the outcome is logged (which route, if any) and a
+///  trigger success schedules the 0.35s verify — "trig=1" alone
+///  proved nothing (four trig=1, zero Now Playing, and the tap
+///  actually selected the 探索 tab). On total failure the
+///  bottom-zone dump is logged for the next round.
 - (void)openNowPlayingAtPoint:(CGPoint)pointInWindow {
-    if ([self openNowPlayingViaRevealAtPoint:pointInWindow]) return;
-    if ([self openNowPlayingViaHitTest]) return;
-    if ([self openNowPlayingViaTapGesture]) return;
-    if ([self openNowPlayingViaWidestAccessoryButton]) return;
-    id target = [self findNowPlayingTrackElement];
-    if (target && [target respondsToSelector:@selector(accessibilityActivate)]) {
-        [target accessibilityActivate];
+    NSString *route = nil;
+    if ([self openNowPlayingViaRevealAtPoint:pointInWindow]) route = @"reveal";
+    else if ([self openNowPlayingViaHitTest]) route = @"route1";
+    else if ([self openNowPlayingViaTapGesture]) route = @"route2";
+    else if ([self openNowPlayingViaWidestAccessoryButton]) route = @"route3";
+    else {
+        id target = [self findNowPlayingTrackElement];
+        if (target && [target respondsToSelector:@selector(accessibilityActivate)]) {
+            NSString *label = nil;
+            if ([target respondsToSelector:@selector(accessibilityLabel)]) label = [target accessibilityLabel];
+            if (label.length > 24) label = [[label substringToIndex:21] stringByAppendingString:@"..."];
+            [self diagLog:@"TAP activate trackElement label=%@ via route4", label.length ? label : @"-"];
+            [target accessibilityActivate];
+            route = @"route4";
+        }
+    }
+    if (route) {
+        [self diagLog:@"TAP OK via %@", route];
+        [self scheduleNowPlayingVerify];
+    } else {
+        [self diagLog:@"TAP all routes FAILED"];
+        [self diagLogBottomZoneDump];
     }
 }
 
@@ -3561,6 +4018,12 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     UITabBarController *tabs = self.tabBarController;
     if (!tabs || !tabs.view) return nil;
     UIView *found = [self locateAccessoryInView:tabs.view];
+    // v1.26: cold start — the content locator fails on an empty
+    // bar, so fall through the same tiers as the sync reveal
+    // (geometry, then the relaxed tier that proved it finds the
+    // accessory on cold start). Routes 1–4 go through here.
+    if (!found) found = [self locateAccessoryByGeometryInView:tabs.view];
+    if (!found) found = [self locateAccessoryByRelaxedGeometryInView:tabs.view];
     if (found) self.accessoryView = found;
     return found;
 }
@@ -3588,6 +4051,268 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     return nil;
 }
 
+#pragma mark - Capsule-tap trigger helpers (v1.26)
+
+/// Shorten a class name for the diagnostic log (SwiftUI hosting
+/// controller names are very long).
+static NSString *CodaShortClassName(Class cls) {
+    if (!cls) return @"-";
+    NSString *name = NSStringFromClass(cls);
+    if (name.length > 22) return [[name substringToIndex:19] stringByAppendingString:@"..."];
+    return name;
+}
+
+/// v1.26: the TRACK AREA — the only region a capsule tap may press.
+/// Left 70% of the window width, the 130pt band directly above the
+/// tab bar (the accessory zone). A control whose center is in here
+/// is the track button (cover + title). A tab button's center is
+/// BELOW the tab bar top; a transport button's center is RIGHT of
+/// 70% width — both are excluded. This is the second layer against
+/// the "tap goes to 探索" bug (2026-12-10 09:11): the first layer
+/// is the locator refusing tab-bar containers (subtreeContainsTabBar),
+/// this one stops the walk-up from pressing a tab/transport button
+/// even if the located view is a wrapper. The tab bar top comes
+/// from the measured frame when sane, else from the standard 49pt
+/// bar + safe area (Face ID iPhones).
+- (CGRect)trackRectForWindow:(UIWindow *)window tabs:(UITabBarController *)tabs {
+    CGFloat w = window.bounds.size.width;
+    CGFloat h = window.bounds.size.height;
+    CGFloat tabBarTop = h - 49.0 - window.safeAreaInsets.bottom;
+    if (tabs.tabBar && tabs.tabBar.superview) {
+        CGRect f = [tabs.tabBar.superview convertRect:tabs.tabBar.frame toView:window];
+        BOOL sane = (f.size.height >= 20.0 && f.size.height <= 100.0 &&
+                     fabs(CGRectGetMaxY(f) - h) <= 10.0);
+        if (sane) tabBarTop = CGRectGetMinY(f);
+    }
+    CGFloat top = MAX(tabBarTop - 130.0, 0);
+    return CGRectMake(0, top, w * 0.7, tabBarTop - top);
+}
+
+/// Track-area guard: only press a UIControl whose center falls
+/// inside the track area.
+- (BOOL)controlCenter:(UIControl *)control isInTrackRect:(CGRect)trackRect window:(UIWindow *)window {
+    if (!control || !window) return NO;
+    CGRect f = [control convertRect:control.bounds toView:window];
+    CGPoint c = CGPointMake(CGRectGetMidX(f), CGRectGetMidY(f));
+    return CGRectContainsPoint(trackRect, c);
+}
+
+/// Log what a trigger actually pressed (class / frame / label /
+/// route). This is the line that answers "trig=1 pressed WHAT":
+/// the 08:50 log only said trig=1, and the user then reported the
+/// tap went to 探索 — a trigger with no identity. Every press site
+/// logs here, so the next log proves whether the track button or a
+/// tab/transport button was pressed.
+- (void)logPressedControl:(UIControl *)control route:(NSString *)route window:(UIWindow *)window {
+    CGRect f = [control convertRect:control.bounds toView:window];
+    NSString *label = control.accessibilityLabel;
+    if (label.length > 24) label = [[label substringToIndex:21] stringByAppendingString:@"..."];
+    [self diagLog:@"TAP pressed %@ %.0fx%.0f @%.0f,%.0f label=%@ via %@",
+        CodaShortClassName([control class]), f.size.width, f.size.height, f.origin.x, f.origin.y,
+        label.length ? label : @"-", route];
+}
+
+- (void)logFiredTapGestureOnView:(UIView *)view route:(NSString *)route {
+    [self diagLog:@"TAP fired tapGesture on %@ via %@", CodaShortClassName([view class]), route];
+}
+
+/// v1.26: walk up from a hit view to the tap handling. Shared by
+/// the UIKit-hitTest trigger, the manual (alpha-ignoring) frame-walk
+/// trigger, and the reveal's track-point trigger. The scroll-view
+/// guard (a hit inside a list is page content, not the player)
+/// and the track-area guard (never press a tab/transport button)
+/// are both enforced here; a control outside the track area is
+/// SKIPPED and the walk continues to its ancestors instead of
+/// pressing it.
+- (BOOL)fireTapFromHitView:(UIView *)hit window:(UIWindow *)window trackRect:(CGRect)trackRect route:(NSString *)route {
+    UIView *v = hit;
+    while (v && v != window) {
+        if ([v isKindOfClass:[UIScrollView class]]) return NO;
+        if ([v isKindOfClass:[UIControl class]]) {
+            UIControl *control = (UIControl *)v;
+            if (![self controlCenter:control isInTrackRect:trackRect window:window]) {
+                v = v.superview;
+                continue;
+            }
+            if (control.enabled) {
+                [self logPressedControl:control route:route window:window];
+                [control sendActionsForControlEvents:UIControlEventTouchUpInside];
+                return YES;
+            }
+            return NO;
+        }
+        for (UIGestureRecognizer *gr in v.gestureRecognizers) {
+            if ([gr isKindOfClass:[UITapGestureRecognizer class]] && gr.enabled) {
+                if ([self fireGestureRecognizer:gr]) {
+                    [self logFiredTapGestureOnView:v route:route];
+                    return YES;
+                }
+            }
+        }
+        v = v.superview;
+    }
+    return NO;
+}
+
+/// Candidate points in the accessory zone, computed from the tab
+/// bar's own frame: x = 25% of the window width (track summary,
+/// far from the transport buttons), y = several heights above the
+/// tab bar's top edge (the accessory is ~50–70pt tall). Also
+/// returns the measured tab bar frame + whether it was sane, for
+/// the failure diagnostic. When the tab bar frame is not
+/// measurable, the top is estimated from the standard 49pt bar +
+/// safe area — the old fallback (h-20/-40) landed INSIDE the tab
+/// bar on Face ID devices (83pt bar) and could press a tab button.
+- (NSArray<NSValue *> *)accessoryZonePointsForTabs:(UITabBarController *)tabs window:(UIWindow *)window tabBarFrame:(CGRect *)outTabBarFrame tabBarSane:(BOOL *)outSane {
+    CGFloat w = window.bounds.size.width;
+    CGFloat h = window.bounds.size.height;
+    CGFloat x = w * 0.25;
+    CGRect tabBarFrame = CGRectZero;
+    if (tabs.tabBar && tabs.tabBar.superview) {
+        tabBarFrame = [tabs.tabBar.superview convertRect:tabs.tabBar.frame toView:window];
+    }
+    BOOL tabBarSane = (tabBarFrame.size.height >= 20.0 && tabBarFrame.size.height <= 100.0 &&
+                       fabs(CGRectGetMaxY(tabBarFrame) - h) <= 10.0);
+    if (outTabBarFrame) *outTabBarFrame = tabBarFrame;
+    if (outSane) *outSane = tabBarSane;
+    CGFloat top = tabBarSane ? CGRectGetMinY(tabBarFrame) : (h - 49.0 - window.safeAreaInsets.bottom);
+    NSMutableArray<NSValue *> *points = [NSMutableArray array];
+    for (NSNumber *dy in @[@-12.0, @-28.0, @-45.0, @-62.0]) {
+        [points addObject:[NSValue valueWithCGPoint:CGPointMake(x, top + dy.doubleValue)]];
+    }
+    return [points copy];
+}
+
+/// v1.26: POSITION-BASED trigger (UIKit hitTest) — it does not need
+/// the accessory to be located at all (the cold-start case where
+/// the locator fails). Each candidate point goes through the
+/// track-area-guarded walk-up. On failure it logs ONE compact
+/// line (tab bar frame + what hitTest found at each point) — the
+/// 08:50 log's bare pos=0 said nothing about WHY it missed.
+/// NOTE: UIKit hitTest returns nil for alpha < 0.01, so this only
+/// works when the accessory is visible (alpha 1). The reveal
+/// restores swept views + the accessory to alpha 1 first; when
+/// that is not enough (cold start, accessory unknown), the manual
+/// trigger below (alpha-ignoring frame walk) is the one that can
+/// land.
+- (BOOL)openNowPlayingViaPositionAtPoint:(CGPoint)pointInWindow
+                                    tabs:(UITabBarController *)tabs
+                                  window:(UIWindow *)window {
+    (void)pointInWindow; // the capsule sits lower than the accessory; the position is computed, not taken from the tap
+    CGFloat w = window.bounds.size.width;
+    CGFloat h = window.bounds.size.height;
+    if (w <= 0 || h <= 0) return NO;
+    CGRect trackRect = [self trackRectForWindow:window tabs:tabs];
+    CGRect tabBarFrame = CGRectZero;
+    BOOL tabBarSane = NO;
+    NSArray<NSValue *> *points = [self accessoryZonePointsForTabs:tabs window:window tabBarFrame:&tabBarFrame tabBarSane:&tabBarSane];
+    NSMutableArray<NSString *> *hits = [NSMutableArray array];
+    for (NSValue *pv in points) {
+        CGPoint p = pv.CGPointValue;
+        if (p.x < 0 || p.x > w * 0.7 || p.y <= 0 || p.y >= h) { [hits addObject:@"-"]; continue; }
+        UIView *hit = [window hitTest:p withEvent:nil];
+        [hits addObject:CodaShortClassName(hit ? [hit class] : Nil)];
+        if (hit && [self fireTapFromHitView:hit window:window trackRect:trackRect route:@"posUIKit"]) {
+            [self diagLog:@"TAP position trigger OK at (%.0f,%.0f)", p.x, p.y];
+            return YES;
+        }
+    }
+    [self diagLog:@"POS uikit FAIL tabBarY=%.0f tabBarH=%.0f sane=%d hits=[%@]",
+        tabBarFrame.origin.y, tabBarFrame.size.height, (int)tabBarSane,
+        [hits componentsJoinedByString:@","]];
+    return NO;
+}
+
+/// v1.26: manual (alpha-ignoring) version of the position trigger.
+/// UIKit's hitTest returns nil for alpha < 0.01 — if the accessory
+/// (or an ancestor of it, e.g. a swept wrapper) is still alpha 0
+/// after the reveal, the UIKit trigger above can never land. The
+/// plugin's own frame walk (manualHitTestInView:) ignores alpha,
+/// so this walks the WINDOW by frames at the same computed
+/// accessory points and fires the guarded walk-up from whatever
+/// it finds. Same scroll-view guard and track-area guard as the
+/// UIKit version. The accessory only needs to EXIST in the
+/// hierarchy, not to be visible.
+- (BOOL)openNowPlayingViaPositionManualAtPoint:(CGPoint)pointInWindow
+                                          tabs:(UITabBarController *)tabs
+                                        window:(UIWindow *)window {
+    (void)pointInWindow;
+    CGFloat w = window.bounds.size.width;
+    CGFloat h = window.bounds.size.height;
+    if (w <= 0 || h <= 0) return NO;
+    CGRect trackRect = [self trackRectForWindow:window tabs:tabs];
+    CGRect tabBarFrame = CGRectZero;
+    BOOL tabBarSane = NO;
+    NSArray<NSValue *> *points = [self accessoryZonePointsForTabs:tabs window:window tabBarFrame:&tabBarFrame tabBarSane:&tabBarSane];
+    NSMutableArray<NSString *> *hits = [NSMutableArray array];
+    for (NSValue *pv in points) {
+        CGPoint p = pv.CGPointValue;
+        if (p.x < 0 || p.x > w * 0.7 || p.y <= 0 || p.y >= h) { [hits addObject:@"-"]; continue; }
+        UIView *hit = [self manualHitTestInView:window point:p];
+        [hits addObject:CodaShortClassName(hit ? [hit class] : Nil)];
+        if (hit && hit != window && [self fireTapFromHitView:hit window:window trackRect:trackRect route:@"posManual"]) {
+            [self diagLog:@"TAP manual position trigger OK at (%.0f,%.0f)", p.x, p.y];
+            return YES;
+        }
+    }
+    [self diagLog:@"POS manual FAIL tabBarY=%.0f tabBarH=%.0f sane=%d hits=[%@]",
+        tabBarFrame.origin.y, tabBarFrame.size.height, (int)tabBarSane,
+        [hits componentsJoinedByString:@","]];
+    return NO;
+}
+
+/// Hit-test the WINDOW at the accessory's track-summary point and
+/// press the UIControl / fire the tap gesture / activate the
+/// widest button found there. Shared by the sync reveal.
+/// v1.26: ALWAYS the 25%-width track-summary point. The user's own
+/// tap point is DELETED as a trigger point: the tap lands on the
+/// capsule (y≈844–859), which is the TAB BAR zone once the tab bar
+/// is back — and when the located view is a tall wrapper the tap
+/// point falls inside it, so the old code hit-tested the 探索 tab
+/// button and "trig=1" pressed it (2026-12-10 09:11: tap goes to
+/// 探索, never to Now Playing). The 25% point is inside the track
+/// area by construction, and the walk-up is track-area-guarded.
+/// The tap point is still logged by handleCapsuleTap; it is never
+/// used as a press point any more.
+- (BOOL)revealTriggerOnAccessory:(UIView *)accessory window:(UIWindow *)window trackRect:(CGRect)trackRect {
+    CGFloat w = accessory.bounds.size.width;
+    CGFloat h = accessory.bounds.size.height;
+    if (w <= 0 || h <= 0) return NO;
+    CGPoint trackPoint = [accessory convertPoint:CGPointMake(w * 0.25, h * 0.5) toView:window];
+    UIView *hit = [window hitTest:trackPoint withEvent:nil];
+    if (hit && [self fireTapFromHitView:hit window:window trackRect:trackRect route:@"reveal"]) return YES;
+    if ([self fireTapGestureInView:accessory]) {
+        [self logFiredTapGestureOnView:accessory route:@"reveal"];
+        return YES;
+    }
+    if ([self openNowPlayingViaWidestAccessoryButton]) return YES;
+    return NO;
+}
+
+/// v1.26: verify 0.35s after a trigger reports success — did Now
+/// Playing actually open? A presented view controller (the Now
+/// Playing sheet) 0.35s after a capsule tap means it opened;
+/// no presented controller means the trigger pressed something
+/// that did not open it (the 08:50 "trig=1 but no Now Playing"
+/// case). The class names are logged so the next round can tell
+/// a Now Playing sheet from any other modal. Runs only after a
+/// trigger returned YES; a failed tap is already logged with the
+/// bottom-zone dump.
+- (void)scheduleNowPlayingVerify {
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        UIViewController *top = [strongSelf topViewController];
+        UITabBarController *tabs = strongSelf.tabBarController;
+        UIViewController *presented = tabs.presentedViewController;
+        [strongSelf diagLog:@"TAP verify nowPlaying=%d top=%@ presented=%@",
+            (int)(presented != nil),
+            top ? CodaShortClassName([top class]) : @"-",
+            presented ? CodaShortClassName([presented class]) : @"-"];
+    });
+}
+
 /// Route 0 (v9, main route): REVEAL AND WINDOW HIT-TEST. On tap it
 /// briefly restores the native UI in place (unhides the tab bar,
 /// sets the accessory alpha back to 1, hides the plugin's own
@@ -3601,14 +4326,44 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 /// Hit-testing the WINDOW (not the accessory's own subtree) is
 /// the v9 change: it respects the real front-to-back order, so
 /// the hit lands on the app's own track button even when the
-/// accessory's subtree walk would miss it. The point used is the
-/// user's own tap point when it falls inside the accessory,
-/// otherwise the accessory's 25%-width track-summary point. If
-/// the trigger opens Now Playing, the sheet covers the restored
+/// accessory's subtree walk would miss it. The point is ALWAYS
+/// the accessory's 25%-width track-summary point (v1.26: the
+/// user's tap point is never used — it sits on the capsule, in
+/// the tab bar zone, and pressing there selected the 探索 tab).
+/// If the trigger opens Now Playing, the sheet covers the restored
 /// UI (v11: the capsule is never hidden, it just sits underneath
 /// the sheet, and the dismissal transition shrinks it back).
 /// Every path restores the plugin's UI, success or failure,
 /// so a failed attempt leaves Safari mode exactly as it was.
+/// v1.26 (fifth pass, sync-only): REVEAL AND TRIGGER. The fourth
+/// redo's two-phase reveal is NOT carried back: its 0.12s async
+/// retry is what flashed the tab bar (~0.1s of native UI) and
+/// swallowed taps while in flight, and its "trig=1" pressed the
+/// 探索 tab button instead of the track button (2026-12-10 09:11).
+/// This version runs once, synchronously, in the same run-loop
+/// turn — no delay, no second attempt, no flash window:
+///  1. Reveal: unhide the tab bar, restore the cached accessory
+///     AND the v17 sweep's hidden bottom views to alpha 1 (the
+///     v1.25 reveal only restored self.accessoryView, which is nil
+///     on cold start, so UIKit hitTest could never land — the
+///     accessory sat in hiddenBottomViews at alpha 0), hide the
+///     plugin capsule, force layout.
+///  2. Position triggers (UIKit, then manual alpha-ignoring):
+///     need no located accessory; both are track-area-guarded.
+///  3. Locate: CACHED accessory first (if still in a window), then
+///     content → geometry → relaxed. The 08:50 log proved the sync
+///     locate was deterministic-NONE because it only tried content
+///     (cold-start empty bar has no cover/title) and never used
+///     the cache — even after the cache held 0x10f838380. The
+///     relaxed tier is what found it; the tier + class + geometry
+///     are logged so the next log proves WHAT was found.
+///  4. Track-point trigger on the located accessory (25% point
+///     ONLY, track-area-guarded walk-up).
+///  5. Restore synchronously (style-guarded): tab bar re-hidden,
+///     accessory + swept views back to alpha 0, capsule back.
+/// Tapping the capsule still never starts playback. The caller
+/// (openNowPlayingAtPoint:) logs the outcome and schedules the
+/// 0.35s verify; on total failure it logs the bottom-zone dump.
 - (BOOL)openNowPlayingViaRevealAtPoint:(CGPoint)pointInWindow {
     UITabBarController *tabs = self.tabBarController;
     UIWindow *window = tabs.view.window;
@@ -3619,6 +4374,13 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     CGFloat accessoryAlpha = self.accessoryView ? self.accessoryView.alpha : -1;
     BOOL accessoryWasHidden = self.accessoryView ? self.accessoryView.hidden : NO;
     BOOL capsuleWasHidden = self.barHost ? self.barHost.hidden : NO;
+    // Snapshot the views the v17 bottom-region sweep hid. The
+    // reveal used to restore only self.accessoryView — nil on cold
+    // start — while the accessory (or its wrapper) sat in this
+    // list at alpha 0. Restore them here; the restore step below
+    // re-hides them. The list itself is left intact for the
+    // heartbeat sweep to manage.
+    NSArray<UIView *> *sweptViews = [self.hiddenBottomViews copy] ?: @[];
 
     // Reveal: unhide the tab bar (the accessory may only exist in
     // the hierarchy while the tab bar is shown), make the
@@ -3629,79 +4391,83 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         self.accessoryView.hidden = NO;
         self.accessoryView.alpha = 1.0;
     }
+    for (UIView *v in sweptViews) v.alpha = 1.0;
     if (self.barHost) self.barHost.hidden = YES;
     [tabs.view layoutIfNeeded];
 
-    // Locate the accessory FRESH (it may have re-appeared with the
-    // tab bar) and hit-test the WINDOW at its track-summary point.
+    CGRect trackRect = [self trackRectForWindow:window tabs:tabs];
     BOOL triggered = NO;
-    UIView *accessory = [self locateAccessoryInView:tabs.view];
-    if (!accessory) {
-        // v18: cold start, nothing has played yet — the accessory
-        // is an empty bar (no cover, no title), so the content
-        // check above fails. Fall back to geometry + tappability
-        // only; the track area is still tappable even with no
-        // content, and that is what the tap has to trigger.
-        accessory = [self locateAccessoryByGeometryInView:tabs.view];
+
+    // Step 1: position triggers (need no located accessory).
+    triggered = [self openNowPlayingViaPositionAtPoint:pointInWindow tabs:tabs window:window];
+    if (!triggered) {
+        triggered = [self openNowPlayingViaPositionManualAtPoint:pointInWindow tabs:tabs window:window];
     }
-    if (accessory) {
+
+    // Step 2: locate — cached accessory first, then content →
+    // geometry → relaxed. (v1.25 only tried content → geometry
+    // here and never consulted the cache, so cold start was a
+    // deterministic NONE even with a warm cache.)
+    UIView *accessory = nil;
+    NSString *locateHow = nil;
+    if (self.accessoryView && self.accessoryView.window) {
+        accessory = self.accessoryView;
+        locateHow = @"cache";
+    }
+    if (!accessory) {
+        accessory = [self locateAccessoryInView:tabs.view];
+        locateHow = @"content";
+    }
+    if (!accessory) {
+        accessory = [self locateAccessoryByGeometryInView:tabs.view];
+        locateHow = @"geometry";
+    }
+    if (!accessory) {
+        accessory = [self locateAccessoryByRelaxedGeometryInView:tabs.view];
+        locateHow = @"relaxed";
+    }
+    if (!accessory) locateHow = @"NONE";
+    CGFloat accY = 0;
+    if (accessory) accY = [accessory convertPoint:CGPointZero toView:window].y;
+    [self diagLog:@"TAP reveal locate=%@ acc=%p (%@ %.0fx%.0f @y=%.0f)",
+        locateHow, accessory, accessory ? NSStringFromClass([accessory class]) : @"-",
+        accessory.bounds.size.width, accessory.bounds.size.height, accY];
+
+    // Step 3: track-point trigger on the located accessory.
+    if (accessory && !triggered) {
         self.accessoryView = accessory;
         accessory.hidden = NO;
         accessory.alpha = 1.0;
-        CGFloat w = accessory.bounds.size.width;
-        CGFloat h = accessory.bounds.size.height;
-        if (w > 0 && h > 0) {
-            // The user's own tap point when it falls inside the
-            // accessory; otherwise the 25%-width track-summary
-            // point (the capsule sits lower than the accessory
-            // once the tab bar is back, so the tap point is
-            // usually outside it — the 25% point is the safe one).
-            CGPoint trackPoint = [accessory convertPoint:CGPointMake(w * 0.25, h * 0.5) toView:window];
-            CGPoint tapInAccessory = [window convertPoint:pointInWindow toView:accessory];
-            if (tapInAccessory.x > 0 && tapInAccessory.x < w * 0.7 &&
-                tapInAccessory.y > 0 && tapInAccessory.y < h) {
-                trackPoint = pointInWindow;
-            }
-            UIView *hit = [window hitTest:trackPoint withEvent:nil];
-            // Walk up to the nearest UIControl and press it.
-            UIView *v = hit;
-            while (v && v != window) {
-                if ([v isKindOfClass:[UIControl class]]) {
-                    UIControl *control = (UIControl *)v;
-                    if (control.enabled) {
-                        [control sendActionsForControlEvents:UIControlEventTouchUpInside];
-                        triggered = YES;
-                    }
-                    break;
-                }
-                v = v.superview;
-            }
-            if (!triggered) triggered = [self fireTapGestureInView:accessory];
-            if (!triggered) triggered = [self openNowPlayingViaWidestAccessoryButton];
-        }
+        triggered = [self revealTriggerOnAccessory:accessory window:window trackRect:trackRect];
     }
 
     // Restore synchronously, before the next redraw: the tab bar
     // never visibly flashes, and Safari mode is exactly as it was.
     // (If Now Playing opened, the sheet covers the restored UI
     // anyway — v11: the capsule stays underneath it, never hidden,
-    // and the dismissal transition shrinks it back.)
-    if (tabBarWasHidden) CodaSetTabBarHidden(tabs, YES);
-    if (self.accessoryView) {
-        self.accessoryView.hidden = accessoryWasHidden;
-        if (accessoryAlpha >= 0) {
-            self.accessoryView.alpha = accessoryAlpha;
-        } else {
-            // v18: the accessory was unknown before this reveal
-            // (cold start, never located — no saved alpha to put
-            // back). This route only runs from the Safari capsule
-            // tap, so Safari mode is in force: put the accessory
-            // back to alpha 0 instead of leaving it at alpha 1
-            // until the next heartbeat sweep hides it again.
-            self.accessoryView.alpha = 0;
+    // and the dismissal transition shrinks it back.) Only restore
+    // when the style is still Safari — if the user switched styles
+    // meanwhile, the style switch already re-applied the correct
+    // state and this must not fight it.
+    if ([[self readStyle] isEqualToString:kStyleSafari]) {
+        if (tabBarWasHidden) CodaSetTabBarHidden(tabs, YES);
+        if (self.accessoryView) {
+            self.accessoryView.hidden = accessoryWasHidden;
+            if (accessoryAlpha >= 0) {
+                self.accessoryView.alpha = accessoryAlpha;
+            } else {
+                // v18: the accessory was unknown before this reveal
+                // (cold start, never located — no saved alpha to put
+                // back). This route only runs from the Safari capsule
+                // tap, so Safari mode is in force: put the accessory
+                // back to alpha 0 instead of leaving it at alpha 1
+                // until the next heartbeat sweep hides it again.
+                self.accessoryView.alpha = 0;
+            }
         }
+        for (UIView *v in sweptViews) v.alpha = 0;
+        if (self.barHost) self.barHost.hidden = capsuleWasHidden;
     }
-    if (self.barHost) self.barHost.hidden = capsuleWasHidden;
     return triggered;
 }
 
@@ -3723,11 +4489,21 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     CGPoint point = CGPointMake(w * 0.25, h * 0.5);
     UIView *hit = [self manualHitTestInView:accessory point:point];
     if (!hit) return NO;
+    // v1.26: same track-area guard as the reveal walk-up — the
+    // manual hit-test can land on a tab button when the located
+    // view is a wrapper, and this route must never press one.
+    UIWindow *window = accessory.window ?: [self keyWindow];
+    CGRect trackRect = window ? [self trackRectForWindow:window tabs:self.tabBarController] : CGRectZero;
     UIView *v = hit;
     while (v && v != accessory.superview) {
         if ([v isKindOfClass:[UIControl class]]) {
             UIControl *control = (UIControl *)v;
+            if (window && ![self controlCenter:control isInTrackRect:trackRect window:window]) {
+                v = v.superview;
+                continue;
+            }
             if (!control.enabled) return NO;
+            if (window) [self logPressedControl:control route:@"route1" window:window];
             [control sendActionsForControlEvents:UIControlEventTouchUpInside];
             return YES;
         }
@@ -3744,7 +4520,11 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 - (BOOL)openNowPlayingViaTapGesture {
     UIView *accessory = [self ensureAccessoryView];
     if (!accessory) return NO;
-    return [self fireTapGestureInView:accessory];
+    if ([self fireTapGestureInView:accessory]) {
+        [self logFiredTapGestureOnView:accessory route:@"route2"];
+        return YES;
+    }
+    return NO;
 }
 
 - (BOOL)fireTapGestureInView:(UIView *)view {
@@ -3790,17 +4570,34 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
 - (BOOL)openNowPlayingViaWidestAccessoryButton {
     NSArray<id> *buttons = [self accessoryButtonsSorted];
     if (buttons.count < 2) return NO;
+    // v1.26: only buttons in the TRACK AREA count. On cold start
+    // the accessory is empty (no track button element), so the
+    // widest button in a wrapper's subtree can be a TAB button —
+    // pressing it selects a tab (the 2026-12-10 09:11 "tap goes
+    // to 探索" symptom). Buttons are skipped when their frame
+    // centre is outside the track area (below the tab bar top, or
+    // right of 70% width). Frames are window coords for UIViews
+    // and screen coords for plain accessibility elements; the main
+    // window is full-screen at origin (0,0), so the two coincide.
+    UIWindow *window = [self keyWindow];
+    CGRect trackRect = window ? [self trackRectForWindow:window tabs:self.tabBarController] : CGRectZero;
     id widest = nil;
     CGFloat widestWidth = 0;
     CGFloat secondWidth = 0;
     for (id b in buttons) {
         CGRect f = [self accessibilityFrameOf:b];
+        if (window && !CGRectContainsPoint(trackRect, CGPointMake(CGRectGetMidX(f), CGRectGetMidY(f)))) continue;
         CGFloat w = CGRectGetWidth(f);
         if (w > widestWidth) { secondWidth = widestWidth; widestWidth = w; widest = b; }
         else if (w > secondWidth) { secondWidth = w; }
     }
     if (widest && widestWidth > 60.0 && widestWidth > secondWidth * 1.5) {
         if ([widest respondsToSelector:@selector(accessibilityActivate)]) {
+            NSString *label = nil;
+            if ([widest respondsToSelector:@selector(accessibilityLabel)]) label = [widest accessibilityLabel];
+            if (label.length > 24) label = [[label substringToIndex:21] stringByAppendingString:@"..."];
+            [self diagLog:@"TAP activate widest button %.0fpt label=%@ via route3",
+                widestWidth, label.length ? label : @"-"];
             return [widest accessibilityActivate];
         }
     }
