@@ -6569,7 +6569,7 @@ static void Tick(void) {
     double rate = [info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue];
     // nowPlayingInfo 的 elapsed 是上次更新时的值，用速率粗略推进（误差由 0.5s tick 修正）
     static double lastElapsed, lastWall;
-    double wall = CACurrentMediaTime();
+    double wall = [NSDate timeIntervalSinceReferenceDate];
     if (elapsed != lastElapsed) { lastElapsed = elapsed; lastWall = wall; }
     double pos = elapsed + (rate > 0 ? (wall - lastWall) * rate : 0);
     NSInteger idx = -1;
