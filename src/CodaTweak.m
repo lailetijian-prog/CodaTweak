@@ -43,9 +43,15 @@
 //  修法：定位器排除插件自己的 view（barHost 子树 + 两个类名）；
 //  tab 栏子树不再整棵跳过，只跳过 platter（platter 本身也匹配
 //  几何+内容，必须按类名排除）；reveal 和 ensure 改成 tabs.view
-//  → 全窗口搜索；滑动前先确保 accessory 已定位，并记下走了
+//  → 主窗口搜索；滑动前先确保 accessory 已定位，并记下走了
 //  哪条路、直接播放可用与否、App 的 CFBundleVersion。触发点
 //  始终按 accessory 自己的 frame 算（25% 宽处），不写死坐标。
+//  v1.27 闪退修复（2026-12-11，主人报“点播放器和左右滑动直接
+//  闪退”，v1.26 没有）：上面那个主窗口搜索会把列表底部的歌曲
+//  行当成 accessory 返回（同时满足几何+内容+可点），点按/滑动
+//  就对着 cell 乱按。修法：两个生产定位器跳过 UIScrollView 子树
+//  （诊断定位器和 v17 横扫本来就跳过），主窗口搜索只搜主窗口，
+//  不再扫全部窗口。版本号保持 v1.27（没发过 Release）。
 //
 //  v4 fixes (2026-12-09, user report on v3):
 //   1. Settings entry never appeared: v3's Settings detection only
@@ -2885,6 +2891,18 @@ static NSString *CodaShortClassName(Class cls) {
         // rejects it), but its other children are now searched.
         if ([self isPluginOwnedView:sub]) continue;
         if ([self isPlatterView:sub]) continue;
+        // v1.27 crash fix: never descend into a scroll view. A
+        // song-row cell at the bottom of the list matches the
+        // accessory's geometry AND content (cover + title) AND
+        // tappability, so the window-wide search returned a list
+        // cell as the "accessory" and the tap/swipe paths then
+        // pressed / fired / activated controls on it — that is
+        // what crashed (v1.26 never returned anything here, so
+        // those paths never ran). The native accessory is never
+        // inside a scroll view. The diagnostic relaxed locator
+        // and the v17 sweep already skip scroll views for the
+        // same reason; this locator was the only one that did not.
+        if ([sub isKindOfClass:[UIScrollView class]]) continue;
         if ([self viewLooksLikeAccessory:sub inContainer:topContainer]) return sub;
         UIView *deeper = [self locateAccessoryFromView:sub topContainer:topContainer includeHidden:includeHidden];
         if (deeper) return deeper;
@@ -2992,6 +3010,11 @@ static NSString *CodaShortClassName(Class cls) {
         // inside it is skipped above.
         if ([self isPluginOwnedView:sub]) continue;
         if ([self isPlatterView:sub]) continue;
+        // v1.27 crash fix: same scroll-view skip as the content
+        // locator — a bottom list cell matches geometry +
+        // tappability too, and must never be returned as the
+        // accessory (see the note above).
+        if ([sub isKindOfClass:[UIScrollView class]]) continue;
         if ([self viewLooksLikeAccessoryGeometry:sub inContainer:topContainer] &&
             [self subtreeContainsControlOrTapGesture:sub]) return sub;
         UIView *deeper = [self locateAccessoryByGeometryFromView:sub topContainer:topContainer includeHidden:includeHidden];
@@ -4411,31 +4434,27 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     }
 }
 
-/// v1.27: window-wide accessory search. Tries the content tier on
-/// every window (key window first), then the geometry tier. The
-/// plugin's own bar row is excluded by the locators themselves
-/// (isPluginOwnedView), so this can never return the capsule row
-/// as the accessory. Trigger points are always computed from the
-/// returned accessory's own frame — never hard-coded coordinates
-/// (windows are 414 / 420 / 440pt wide on different devices).
-- (UIView *)locateAccessoryAcrossWindows {
-    NSArray<UIWindow *> *windows = [UIApplication sharedApplication].windows;
-    if (!windows.count) return nil;
-    NSMutableArray<UIWindow *> *ordered = [NSMutableArray array];
-    UIWindow *key = [self keyWindow];
-    if (key) [ordered addObject:key];
-    for (UIWindow *win in windows) {
-        if (win != key) [ordered addObject:win];
-    }
-    for (UIWindow *win in ordered) {
-        UIView *found = [self locateAccessoryInView:win];
-        if (found) return found;
-    }
-    for (UIWindow *win in ordered) {
-        UIView *found = [self locateAccessoryByGeometryInView:win];
-        if (found) return found;
-    }
-    return nil;
+/// v1.27: main-window accessory search. Tries the content tier,
+/// then the geometry tier. The plugin's own bar row is excluded
+/// by the locators themselves (isPluginOwnedView), so this can
+/// never return the capsule row as the accessory. Trigger points
+/// are always computed from the returned accessory's own frame —
+/// never hard-coded coordinates (windows are 414 / 420 / 440pt
+/// wide on different devices).
+/// v1.27 crash fix: only the main window is searched (the window
+/// holding tabs.view, else the key window). The first version of
+/// this searched EVERY window, so a view from a keyboard/system
+/// window could be returned as the "accessory" and then pressed
+/// / activated by the tap/swipe paths. The native accessory
+/// lives in the main window's tab-bar area; it is never in
+/// another window.
+- (UIView *)locateAccessoryInMainWindow {
+    UITabBarController *tabs = self.tabBarController;
+    UIWindow *window = tabs.view.window ?: [self keyWindow];
+    if (!window) return nil;
+    UIView *found = [self locateAccessoryInView:window];
+    if (found) return found;
+    return [self locateAccessoryByGeometryInView:window];
 }
 
 /// The located accessory, re-locating it if it was never found (the
@@ -4455,10 +4474,11 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         }
     }
     // v1.27: the accessory may live outside tabs.view (another
-    // container in the key window, or nested in the tab bar). Search
-    // window-wide, plugin views excluded — a stale nil here used to
-    // kill every tap route and every swipe's accessibility path.
-    UIView *winFound = [self locateAccessoryAcrossWindows];
+    // container in the main window, or nested in the tab bar).
+    // Search the main window, plugin views excluded — a stale
+    // nil here used to kill every tap route and every swipe's
+    // accessibility path.
+    UIView *winFound = [self locateAccessoryInMainWindow];
     if (winFound) {
         self.accessoryView = winFound;
         [self diagLog:@"ACC located via window: %@ %.0fx%.0f",
@@ -4550,11 +4570,11 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     }
     if (!accessory) {
         // v1.27: the accessory may live outside tabs.view — search
-        // the key window (plugin views excluded, so the plugin's
+        // the main window (plugin views excluded, so the plugin's
         // own capsule row can never be returned here). The
         // 2026-12-11 logs proved the narrow locate misses it on
-        // several devices while a window-wide search reaches it.
-        accessory = [self locateAccessoryAcrossWindows];
+        // several devices while a main-window search reaches it.
+        accessory = [self locateAccessoryInMainWindow];
         if (accessory) {
             [self diagLog:@"TAP reveal acc via window: %@ %.0fx%.0f",
                 NSStringFromClass([accessory class]),
