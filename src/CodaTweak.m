@@ -65,6 +65,30 @@
 //  用类型元数据校验单例是真的 PlayerService，否则不调；
 //  并加 NSUserDefaults 面包屑（上次直接调用 / 上次找到的
 //  accessory），下次启动先记到日志里。
+//  v1.27 点按修法 #3（2026-12-11，主人报“不闪退了，但是点
+//  胶囊进一次播放页后就进不去了，必须重新按播放或切歌才
+//  能再进一次”，胶囊截图：封面、Complicated、副标题、
+//  暂停按钮都在，正在播）：胶囊本身正常，是 reveal 找不
+//  到藏起来的原生 accessory——进播放页再退出来，SwiftUI
+//  重建 tab 栏，旧缓存 detach，心跳重搜失败；新实例要么
+//  还没加回层级、要么还没填内容（内容层要封面/标题，几
+//  何层要 UIControl/手势，全 miss）；而且 reveal 的同步
+//  locate 和 tab 栏取消隐藏在同一个 run-loop 里，
+//  layoutIfNeeded 只做 UIKit 布局，不跑 SwiftUI 渲染，
+//  所以 locate 太早了。按播放/切歌能把它带回来，是因为
+//  播放状态变化强制 SwiftUI 重新渲染。修法两部分：
+//  （a）结构定位层——从 iOS 26 的 _UIFloatingBarContainerView
+//  / FloatingBarHostingView 里找贴底的条，只看 frame（贴
+//  底、1–160pt 高、≥50% 宽），不要内容/控件；子树里有
+//  UITabBar 的不要（第五版按到探索键的教训）；作为主窗
+//  口搜索的最后一层（内容 → 几何 → 结构）。
+//  （b）延迟重试一次——同步 locate 全失败时 tab 栏保持可
+//  见，0.15s 后再找一次（等 SwiftUI 渲染完），找到就触
+//  发，找不到才恢复并记日志；重试期间第二次点按不重复
+//  调度。这不是 v1.26 第四版的异步重试：那版用诊断宽松
+//  定位器，找到了含 tab 栏的高 wrapper 按到了探索；这版
+//  只用严格层 + 结构层，结构层拒含 tab 栏的子树，所以按
+//  不到 tab 键。触发和恢复抽成 helper，同步和重试共用。
 //
 //  v4 fixes (2026-12-09, user report on v3):
 //   1. Settings entry never appeared: v3's Settings detection only
@@ -1549,6 +1573,11 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, strong) UIView *barRow;               // the 3-element row
 @property (nonatomic, strong) NSLayoutConstraint *barRowBottomConstraint;
 @property (nonatomic, weak) UIView *accessoryView;          // located mini-player accessory
+// v1.27 (third pass): a delayed reveal retry is in flight — the
+// sync locate found nothing, the tab bar is still visible, and the
+// retry (0.15s later) owns the restore. Guards double-scheduling
+// and tells openNowPlayingAtPoint not to log FAILED yet.
+@property (nonatomic, assign) BOOL revealRetryPending;
 // v16: last time the overlap-triggered full Safari re-apply ran
 // (3s cooldown so a persistent locate failure cannot re-apply
 // every heartbeat tick).
@@ -2542,8 +2571,13 @@ static NSString *CodaShortClassName(Class cls) {
     for (UIWindow *win in windows) {
         UIView *content = [self locateAccessoryInView:win];
         UIView *geom = content ? nil : [self locateAccessoryByGeometryInView:win];
-        UIView *relaxed = (content || geom) ? nil : [self diagLocateAccessoryByRelaxedGeometryInView:win];
-        [self diagLog:@"ACC search win%ld key=%d content=%@ geom=%@ relaxed=%@",
+        // v1.27 (third pass): structural tier (floating-bar
+        // container, frame only) — runs when content + geometry
+        // both miss, so the log shows whether the accessory is
+        // present-but-unpopulated rather than truly absent.
+        UIView *structural = (content || geom) ? nil : [self locateAccessoryInFloatingBar:win];
+        UIView *relaxed = (content || geom || structural) ? nil : [self diagLocateAccessoryByRelaxedGeometryInView:win];
+        [self diagLog:@"ACC search win%ld key=%d content=%@ geom=%@ struct=%@ relaxed=%@",
             (long)idx, (int)(win == [self keyWindow]),
             content ? [NSString stringWithFormat:@"%@ %.0fx%.0f @y=%.0f",
                        NSStringFromClass([content class]), content.bounds.size.width,
@@ -2551,6 +2585,9 @@ static NSString *CodaShortClassName(Class cls) {
             geom ? [NSString stringWithFormat:@"%@ %.0fx%.0f @y=%.0f",
                     NSStringFromClass([geom class]), geom.bounds.size.width,
                     geom.bounds.size.height, [geom convertPoint:CGPointZero toView:win].y] : @"-",
+            structural ? [NSString stringWithFormat:@"%@ %.0fx%.0f @y=%.0f",
+                    NSStringFromClass([structural class]), structural.bounds.size.width,
+                    structural.bounds.size.height, [structural convertPoint:CGPointZero toView:win].y] : @"-",
             relaxed ? [NSString stringWithFormat:@"%@ %.0fx%.0f @y=%.0f",
                        NSStringFromClass([relaxed class]), relaxed.bounds.size.width,
                        relaxed.bounds.size.height, [relaxed convertPoint:CGPointZero toView:win].y] : @"-"];
@@ -4593,6 +4630,14 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     // a 0.35s verify line saying whether Now Playing opened.
     NSString *route = nil;
     if ([self openNowPlayingViaRevealAtPoint:pointInWindow]) route = @"reveal";
+    else if (self.revealRetryPending) {
+        // v1.27 (third pass): a delayed reveal retry is in flight
+        // (tab bar still visible). The retry logs TAP OK / FAILED
+        // itself — the other routes need the accessory too, so
+        // skip them, and do not log FAILED yet.
+        [self diagLog:@"TAP reveal retry pending"];
+        return;
+    }
     else if ([self openNowPlayingViaHitTest]) route = @"route1";
     else if ([self openNowPlayingViaTapGesture]) route = @"route2";
     else if ([self openNowPlayingViaWidestAccessoryButton]) route = @"route3";
@@ -4632,7 +4677,69 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     if (!window) return nil;
     UIView *found = [self locateAccessoryInView:window];
     if (found) return found;
-    return [self locateAccessoryByGeometryInView:window];
+    found = [self locateAccessoryByGeometryInView:window];
+    if (found) return found;
+    // v1.27 (third pass): structural tier — find the accessory by
+    // WHERE it lives, not by what it contains. After Now Playing
+    // is dismissed, SwiftUI may re-add the accessory before its
+    // content/controls are populated, so the content tier (needs
+    // cover/label) and the geometry tier (needs a UIControl/tap
+    // gesture) both miss it even though it is on screen and
+    // playing. The iOS 26 tab bar's bottom accessory is hosted
+    // in _UIFloatingBarContainerView (its SwiftUI hosting view is
+    // FloatingBarHostingView) — both are in the user's DUMP.
+    return [self locateAccessoryInFloatingBar:window];
+}
+
+/// v1.27 (third pass): structural accessory locate. Find the
+/// iOS 26 floating-bar container in the window, then the
+/// bottom-anchored bar inside it. Frame rules only — no content
+/// or tappability requirement (that is the point: an accessory
+/// that SwiftUI has re-added but not yet populated still has
+/// the mini-player's frame). Any view whose subtree contains a
+/// UITabBar is rejected (a wrapper around both accessory and
+/// tab bar must never be returned — the fifth v1.26 redo
+/// pressed Explore that way).
+- (UIView *)locateAccessoryInFloatingBar:(UIWindow *)window {
+    if (!window) return nil;
+    UIView *barContainer = [self findViewWithClassSubstring:@"FloatingBarContainerView" inView:window];
+    if (!barContainer) barContainer = [self findViewWithClassSubstring:@"FloatingBarHostingView" inView:window];
+    if (!barContainer) return nil;
+    return [self findBottomAnchoredBarInView:barContainer topContainer:window];
+}
+
+/// Recursive class-name search (substring match — the hosting
+/// view's class is a mangled Swift generic). Skips scroll-view
+/// subtrees like every other locator.
+- (UIView *)findViewWithClassSubstring:(NSString *)sub inView:(UIView *)view {
+    if (!view || sub.length == 0) return nil;
+    for (UIView *s in view.subviews) {
+        if ([s isKindOfClass:[UIScrollView class]]) continue;
+        if ([NSStringFromClass([s class]) containsString:sub]) return s;
+        UIView *deeper = [self findViewWithClassSubstring:sub inView:s];
+        if (deeper) return deeper;
+    }
+    return nil;
+}
+
+/// Recursive structural search inside the floating-bar container:
+/// first bottom-anchored bar (same frame rules as the diagnostic
+/// relaxed tier, via diagViewLooksLikeAccessoryRelaxedGeometry),
+/// rejecting full-screen containers, the tab bar itself, platters,
+/// plugin-owned views, scroll-view subtrees, and any view whose
+/// subtree contains a UITabBar.
+- (UIView *)findBottomAnchoredBarInView:(UIView *)view topContainer:(UIView *)topContainer {
+    for (UIView *sub in view.subviews) {
+        if ([self isPluginOwnedView:sub]) continue;
+        if ([self isPlatterView:sub]) continue;
+        if ([sub isKindOfClass:[UIScrollView class]]) continue;
+        if ([sub isKindOfClass:[UITabBar class]]) continue;
+        if ([self diagViewLooksLikeAccessoryRelaxedGeometry:sub inContainer:topContainer] &&
+            ![self diagSubtreeContainsTabBar:sub]) return sub;
+        UIView *deeper = [self findBottomAnchoredBarInView:sub topContainer:topContainer];
+        if (deeper) return deeper;
+    }
+    return nil;
 }
 
 /// The located accessory, re-locating it if it was never found (the
@@ -4718,6 +4825,11 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     UIWindow *window = tabs.view.window;
     if (!tabs || !tabs.view || !window) return NO;
 
+    // v1.27 (third pass): a delayed retry is already in flight (a
+    // second tap inside the 0.15s window) — it owns the tab-bar
+    // restore; do not start another and do not touch the tab bar.
+    if (self.revealRetryPending) return NO;
+
     // Save the plugin's UI state so every path can restore it.
     BOOL tabBarWasHidden = CodaIsTabBarHidden(tabs);
     CGFloat accessoryAlpha = self.accessoryView ? self.accessoryView.alpha : -1;
@@ -4762,47 +4874,134 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         }
     }
     if (accessory) {
-        self.accessoryView = accessory;
-        accessory.hidden = NO;
-        accessory.alpha = 1.0;
-        CGFloat w = accessory.bounds.size.width;
-        CGFloat h = accessory.bounds.size.height;
-        if (w > 0 && h > 0) {
-            // The user's own tap point when it falls inside the
-            // accessory; otherwise the 25%-width track-summary
-            // point (the capsule sits lower than the accessory
-            // once the tab bar is back, so the tap point is
-            // usually outside it — the 25% point is the safe one).
-            CGPoint trackPoint = [accessory convertPoint:CGPointMake(w * 0.25, h * 0.5) toView:window];
-            CGPoint tapInAccessory = [window convertPoint:pointInWindow toView:accessory];
-            if (tapInAccessory.x > 0 && tapInAccessory.x < w * 0.7 &&
-                tapInAccessory.y > 0 && tapInAccessory.y < h) {
-                trackPoint = pointInWindow;
-            }
-            UIView *hit = [window hitTest:trackPoint withEvent:nil];
-            // Walk up to the nearest UIControl and press it.
-            UIView *v = hit;
-            while (v && v != window) {
-                if ([v isKindOfClass:[UIControl class]]) {
-                    UIControl *control = (UIControl *)v;
-                    if (control.enabled) {
-                        [control sendActionsForControlEvents:UIControlEventTouchUpInside];
-                        triggered = YES;
-                    }
-                    break;
-                }
-                v = v.superview;
-            }
-            if (!triggered) triggered = [self fireTapGestureInView:accessory];
-            if (!triggered) triggered = [self openNowPlayingViaWidestAccessoryButton];
-        }
+        triggered = [self triggerAccessory:accessory atPoint:pointInWindow inWindow:window];
+        // Restore synchronously, before the next redraw: the tab
+        // bar never visibly flashes, and Safari mode is exactly
+        // as it was. (If Now Playing opened, the sheet covers the
+        // restored UI anyway — v11: the capsule stays underneath
+        // it, never hidden, and the dismissal transition shrinks
+        // it back.)
+        [self restoreAfterRevealWithTabs:tabs tabBarWasHidden:tabBarWasHidden accessoryAlpha:accessoryAlpha accessoryWasHidden:accessoryWasHidden capsuleWasHidden:capsuleWasHidden];
+        return triggered;
     }
 
-    // Restore synchronously, before the next redraw: the tab bar
-    // never visibly flashes, and Safari mode is exactly as it was.
-    // (If Now Playing opened, the sheet covers the restored UI
-    // anyway — v11: the capsule stays underneath it, never hidden,
-    // and the dismissal transition shrinks it back.)
+    // v1.27 (third pass): the sync locate found nothing on any
+    // tier. The accessory may only be re-added / re-populated by
+    // SwiftUI on the next run-loop turn after the tab bar became
+    // visible — layoutIfNeeded above only does UIKit layout, it
+    // does not run SwiftUI's render pass. Keep the tab bar
+    // visible and retry once after 0.15s; the retry owns the
+    // restore. This is NOT the v1.26 fourth redo's async retry:
+    // that one used the diagnostic relaxed locator, which found
+    // a tall wrapper containing both accessory and tab bar and
+    // pressed Explore. This retry uses only the strict tiers +
+    // the floating-bar structural tier above, and the structural
+    // tier rejects any view whose subtree contains a UITabBar —
+    // so it can never press a tab button.
+    self.revealRetryPending = YES;
+    __weak CodaTweakManager *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        __strong CodaTweakManager *strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf.revealRetryPending) return;
+        strongSelf.revealRetryPending = NO;
+        UITabBarController *retryTabs = strongSelf.tabBarController;
+        UIWindow *retryWindow = retryTabs.view.window;
+        if (!retryTabs || !retryTabs.view || !retryWindow) {
+            [strongSelf diagLog:@"TAP reveal retry aborted (no window)"];
+            return;
+        }
+        if (![[strongSelf readStyle] isEqualToString:kStyleSafari] || ![strongSelf isPortraitInterface]) {
+            // Style / orientation changed mid-wait — the
+            // style-switch path already restores the stock bar;
+            // do not touch the tab bar here.
+            [strongSelf diagLog:@"TAP reveal retry aborted (style changed)"];
+            return;
+        }
+        if ([UIApplication sharedApplication].applicationState != UIApplicationStateActive) {
+            [strongSelf restoreAfterRevealWithTabs:retryTabs tabBarWasHidden:tabBarWasHidden accessoryAlpha:accessoryAlpha accessoryWasHidden:accessoryWasHidden capsuleWasHidden:capsuleWasHidden];
+            [strongSelf diagLog:@"TAP reveal retry aborted (background)"];
+            return;
+        }
+        UIView *retryAccessory = [strongSelf locateAccessoryInView:retryTabs.view];
+        if (!retryAccessory) retryAccessory = [strongSelf locateAccessoryByGeometryInView:retryTabs.view];
+        if (!retryAccessory) retryAccessory = [strongSelf locateAccessoryInMainWindow];
+        BOOL retryTriggered = NO;
+        if (retryAccessory) {
+            [strongSelf diagLog:@"TAP reveal retry found acc: %@ %.0fx%.0f",
+                NSStringFromClass([retryAccessory class]),
+                retryAccessory.bounds.size.width, retryAccessory.bounds.size.height];
+            retryTriggered = [strongSelf triggerAccessory:retryAccessory atPoint:pointInWindow inWindow:retryWindow];
+        }
+        [strongSelf restoreAfterRevealWithTabs:retryTabs tabBarWasHidden:tabBarWasHidden accessoryAlpha:accessoryAlpha accessoryWasHidden:accessoryWasHidden capsuleWasHidden:capsuleWasHidden];
+        if (retryTriggered) {
+            [strongSelf diagLog:@"TAP OK via reveal-retry"];
+            [strongSelf scheduleNowPlayingVerify];
+        } else {
+            [strongSelf diagLog:@"TAP reveal retry FAILED"];
+            [strongSelf diagLogBottomZoneDump];
+        }
+    });
+    // Do NOT restore here — the retry owns the restore.
+    return NO;
+}
+
+/// Trigger a located accessory: window hit-test at its
+/// track-summary point, walk up to a UIControl and press it;
+/// else fire a tap gesture in its subtree; else activate its
+/// widest button. Extracted from openNowPlayingViaRevealAtPoint
+/// (v1.27 third pass) so the delayed retry uses the exact same
+/// trigger — no drift between the two paths. Sets
+/// self.accessoryView first (the widest-button route reads it).
+- (BOOL)triggerAccessory:(UIView *)accessory atPoint:(CGPoint)pointInWindow inWindow:(UIWindow *)window {
+    if (!accessory || !window) return NO;
+    self.accessoryView = accessory;
+    accessory.hidden = NO;
+    accessory.alpha = 1.0;
+    CGFloat w = accessory.bounds.size.width;
+    CGFloat h = accessory.bounds.size.height;
+    if (w <= 0 || h <= 0) return NO;
+    // The user's own tap point when it falls inside the
+    // accessory; otherwise the 25%-width track-summary point
+    // (the capsule sits lower than the accessory once the tab
+    // bar is back, so the tap point is usually outside it —
+    // the 25% point is the safe one).
+    CGPoint trackPoint = [accessory convertPoint:CGPointMake(w * 0.25, h * 0.5) toView:window];
+    CGPoint tapInAccessory = [window convertPoint:pointInWindow toView:accessory];
+    if (tapInAccessory.x > 0 && tapInAccessory.x < w * 0.7 &&
+        tapInAccessory.y > 0 && tapInAccessory.y < h) {
+        trackPoint = pointInWindow;
+    }
+    BOOL triggered = NO;
+    UIView *hit = [window hitTest:trackPoint withEvent:nil];
+    // Walk up to the nearest UIControl and press it.
+    UIView *v = hit;
+    while (v && v != window) {
+        if ([v isKindOfClass:[UIControl class]]) {
+            UIControl *control = (UIControl *)v;
+            if (control.enabled) {
+                [control sendActionsForControlEvents:UIControlEventTouchUpInside];
+                triggered = YES;
+            }
+            break;
+        }
+        v = v.superview;
+    }
+    if (!triggered) triggered = [self fireTapGestureInView:accessory];
+    if (!triggered) triggered = [self openNowPlayingViaWidestAccessoryButton];
+    return triggered;
+}
+
+/// Restore the plugin's UI after a reveal attempt (sync or
+/// delayed retry): re-hide the tab bar if it was hidden, put
+/// the accessory back to its saved hidden/alpha, unhide the
+/// capsule. Extracted (v1.27 third pass) so both paths restore
+/// identically.
+- (void)restoreAfterRevealWithTabs:(UITabBarController *)tabs
+                  tabBarWasHidden:(BOOL)tabBarWasHidden
+                   accessoryAlpha:(CGFloat)accessoryAlpha
+                 accessoryWasHidden:(BOOL)accessoryWasHidden
+                   capsuleWasHidden:(BOOL)capsuleWasHidden {
+    if (!tabs) return;
     if (tabBarWasHidden) CodaSetTabBarHidden(tabs, YES);
     if (self.accessoryView) {
         self.accessoryView.hidden = accessoryWasHidden;
@@ -4819,7 +5018,6 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         }
     }
     if (self.barHost) self.barHost.hidden = capsuleWasHidden;
-    return triggered;
 }
 
 /// Route 1: hit-test the accessory's track-summary area and press the
