@@ -2,6 +2,24 @@
 
 目标：官方 Coda（已在 0.1.6-beta1 和 0.1.6-beta3 上验证），最低 iOS 16.0；只认主程序可执行文件名 `CodaIOS`，不认 bundle ID 和版本号。不越狱：dylib 在打包时注入 IPA，安装时整个包重新签名（AltStore/SideStore）。
 
+## v1.27（2026-12-11）：Safari 点按进不去 + 左右滑动切歌失效，别人设备上也一样
+
+**主人 09:45 的原话：** “你给我排查一下，为什么我这个插件给别人用别人的系统跟我也差不多，有些是27.0.1有些是27.2.1，有些是27.3beta1和我一样，但是他们在Safari样式底栏的就会左右滑动切歌失效，不管怎么样都无法点击进入播放页。排查一下修复”
+
+**排查结论（2026-12-11 三段日志：主人的 09:42 + 别人两台，414x896 和 440x956）：**
+1. **ACC 搜索找到的 `CodaPassthroughView` 不是原生小播放器，是插件自己的 barRow。** 三段日志里的尺寸分别是 366x49、360x49、386x49——全是屏宽 − 54（27pt × 2 边距）、高 49pt、底边离屏底正好 28pt，和插件自己的 Safari 胶囊行完全吻合；fork 源码里根本没有 `CodaPassthroughView` 这个类。定位器从不排除插件自己的 view，所以全窗口搜索返回了自家胶囊行。“全窗口搜索能找到小播放器”这个结论是错的——它找到的是自家 barRow。
+2. **点按失败的真原因：** 点按的 reveal 只在 `tabs.view` 里找，又跳过整个 UITabBar 子树；冷启动/待播未播时原生 accessory 是空条（无封面无标题），内容层和几何层都失败 → 全部路失败。别人设备上“不管怎么样都进不去”，说明他们的 Coda 版本上 accessory 从来就没被定位到（可能嵌在 tab 栏子树里，或几何/内容不一样）。
+3. **滑动失败的真原因：** `performPlayerAction` 先走无障碍路，但 `accessoryView` 一直是 nil，无障碍路没按钮可点；直接调 PlayerService 的路只在符号解析成功时才走，别的 Coda 版本上解析失败就什么都不做，而且全程没有日志，看不见走到哪一步。手势本身没问题（主人的日志里 `TAP capsule fired` 正常触发；点按和滑动是两个独立手势）。
+
+**这一版改了什么（只改 Safari 点按和切歌这两条路）：**
+- **定位器排除插件自己的 view：** 新增 `isPluginOwnedView`（barHost 子树 + `CodaPassthroughView` / `CodaBarHostView` 两个类名），三个定位器（内容层、几何层、诊断宽松层）都跳过它。ACC 搜索从此只会报真正的小播放器或 `-`，不再报自家胶囊行。
+- **tab 栏子树不再整棵跳过：** v9 的“永不进 tab 栏”改成只跳过 platter（`_UITabBarPlatterView` / `_UITabBarItemPlatterView`，按类名后缀认，子树也不进）——完整 platter（398x62）本身也匹配几何+内容，必须排除；tab 栏本身永远不是候选（几何已排除），但它里面的其他子 view 现在能被搜到。v17 的注释早就承认旧定位器够不到嵌在 tab 栏里的 accessory。
+- **reveal 和 ensure 改成 tabs.view → 全窗口搜索：** 新增 `locateAccessoryAcrossWindows`（先内容层扫全部窗口，主窗口优先，再几何层），reveal 在 tabs.view 两层都失败后回落到它；`ensureAccessoryView` 也一样。触发点始终按找到的 accessory 自己的 frame 算（25% 宽处），不写死坐标——三个设备的窗口分别是 414 / 420 / 440 宽。
+- **滑动前先确保 accessory 已定位，并记日志：** `performPlayerAction` 开头调 `ensureAccessoryView`（升级后的），再记一行 `PLAY act=N dir=L(next)/R(prev)/toggle route=acc/direct/none acc=Y/N direct=0/1 ver=xx`——方向、走了哪条路、accessory 找到没有、直接播放可用与否、App 的版本号全在里面。直接调 PlayerService 的逻辑本身没动：build 15 硬编码地址永远只在 build 15 上用。
+- **点按日志：** reveal 经全窗口找到 accessory 时记 `TAP reveal acc via window: …`；ensure 经全窗口找到时记 `ACC located via window: …`。
+
+**没动的：** 滚动收缩的自动点当前 tab、日志开关默认关、复制到剪贴板、仓库链接、三样式、入口、双指长按，全部照 v1.26。不调 `setTabBarHidden` 去模拟收缩。
+
 ## v1.26（2026-12-10，发布版）：换思路——切后台回来自动点一下当前 tab 按钮；日志开关默认关；复制到剪贴板；面板底部加仓库链接
 
 **底子：第八版（`5ee41cba`，v1.25 + 诊断日志）。** 第九版 `d72a5c2`（platter 切换）、第十版 `b29defd`（platter 类名）、第十一版 `f6322c8`（scroll view 跟踪）、第十二版 `4ef0fb53`（frame 缩放）这条线全部作废——第十二版主人也测了，还是不行。这一版不带回第九到第十二版的任何东西，也不碰 Safari。

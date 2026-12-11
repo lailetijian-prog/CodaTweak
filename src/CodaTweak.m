@@ -24,6 +24,29 @@
 //  the Settings page as a guaranteed fallback, and a long-press on the
 //  native tab bar as a second way back (see "STYLE SWITCHING" below).
 //
+//  v1.27 (2026-12-11): Safari 点按进不去 + 左右滑动切歌失效，
+//  别人设备上也一样（iOS 27.0.1 / 27.2.1 / 27.3beta1，Coda 版本
+//  可能也和主人的 beta1 build 15 / beta3 build 18 不一样）。
+//  排查结论（2026-12-11 三段日志，主人的 09:42 + 别人两台）：
+//   1. ACC 搜索找到的 "CodaPassthroughView 386x49 / 360x49 /
+//      366x49" 不是原生小播放器，是插件自己的 barRow——宽 =
+//      屏宽 − 54（27pt × 2 边距）、高 49pt、底边离屏底正好 28pt，
+//      三台设备全吻合；fork 源码里根本没有 CodaPassthroughView
+//      这个类。定位器从不排除插件自己的 view，所以全窗口搜索
+//      返回了自家胶囊行；点按那条路只在 tabs.view 里找，又跳过
+//      整个 UITabBar 子树，冷启动/待播未播时原生 accessory 是
+//      空条（无封面无标题）→ 内容层和几何层都失败 → 全部路
+//      失败。滑动同理：accessoryView 一直是 nil，无障碍路没
+//      按钮可点；直接调 PlayerService 的路只在符号解析成功时
+//      才走，别的 Coda 版本上解析失败就什么都不做，而且全程
+//      没有日志，看不见走到了哪一步。
+//  修法：定位器排除插件自己的 view（barHost 子树 + 两个类名）；
+//  tab 栏子树不再整棵跳过，只跳过 platter（platter 本身也匹配
+//  几何+内容，必须按类名排除）；reveal 和 ensure 改成 tabs.view
+//  → 全窗口搜索；滑动前先确保 accessory 已定位，并记下走了
+//  哪条路、直接播放可用与否、App 的 CFBundleVersion。触发点
+//  始终按 accessory 自己的 frame 算（25% 宽处），不写死坐标。
+//
 //  v4 fixes (2026-12-09, user report on v3):
 //   1. Settings entry never appeared: v3's Settings detection only
 //      followed presented/nav/tab view controllers, so it never reached
@@ -1526,8 +1549,8 @@ static NSString *CodaShortClassName(Class cls) {
 /// The plugin's own settings page, opened from the "x插件" entry in
 /// Coda's Settings page (pushed onto the Settings navigation stack).
 /// It mirrors the fork's Settings > 杂项 > 底栏样式
-/// section exactly: title "CodaTweak v1.26" (v1.26: this build
-/// renames it from v1.25 so the installed version is visible), a segmented picker
+/// section exactly: title "CodaTweak v1.27" (v1.27: this build
+/// renames it from v1.26 so the installed version is visible), a segmented picker
 /// 原始版本 / 滚动收缩 / Safari 风格, and the caption
 /// "Safari 风格：竖屏底栏收成小胶囊，左推荐、右音乐库，中间上划进探索，左右滑动切歌".
 /// The section header above the picker stays "底栏样式" — only the
@@ -1551,7 +1574,7 @@ static NSString *CodaShortClassName(Class cls) {
 - (instancetype)init {
     self = [super initWithStyle:UITableViewStyleGrouped];
     if (!self) return nil;
-    self.title = @"CodaTweak v1.26";
+    self.title = @"CodaTweak v1.27";
     return self;
 }
 
@@ -2374,7 +2397,13 @@ static NSString *CodaShortClassName(Class cls) {
 - (UIView *)diagLocateAccessoryByRelaxedGeometryFromView:(UIView *)view topContainer:(UIView *)topContainer includeHidden:(BOOL)includeHidden {
     for (UIView *sub in view.subviews) {
         if (!includeHidden && sub.hidden) continue;
-        if ([sub isKindOfClass:[UITabBar class]]) continue;
+        // v1.27: skip the plugin's own bar and platter subtrees,
+        // same as the other two locators (the old tab-bar skip is
+        // replaced, not removed: the tab bar can never be a match
+        // itself, and a tab-bar-containing subtree is still
+        // rejected below).
+        if ([self isPluginOwnedView:sub]) continue;
+        if ([self isPlatterView:sub]) continue;
         if ([sub isKindOfClass:[UIScrollView class]]) continue;
         if ([self diagViewLooksLikeAccessoryRelaxedGeometry:sub inContainer:topContainer] &&
             [self subtreeContainsControlOrTapGesture:sub] &&
@@ -2788,6 +2817,44 @@ static NSString *CodaShortClassName(Class cls) {
     // already hidden above, and the accessory's chrome goes with it.
 }
 
+/// v1.27: is this view part of the plugin's own bar? The bar row
+/// is a CodaPassthroughView inside a CodaBarHostView (the barHost).
+/// The row matches the accessory's geometry AND content (it shows
+/// the track's cover + title), so every accessory locator must
+/// skip it — otherwise a window-wide search returns the plugin's
+/// own row as the "accessory" (the 2026-12-11 logs: 366x49 /
+/// 360x49 / 386x49, all screenWidth-54, bottom gap exactly 28pt —
+/// the barRow's fingerprint, not the native mini player). The app
+/// has no class with these names (checked against the 0.1.5 fork
+/// source), so a class-name check is safe; the superview walk
+/// covers the capsule/buttons inside the row, whose classes are
+/// plain UIButton/UIView.
+- (BOOL)isPluginOwnedView:(UIView *)view {
+    if (!view) return NO;
+    if (view == self.barHost) return YES;
+    for (UIView *v = view; v; v = v.superview) {
+        if (v == self.barHost) return YES;
+        NSString *name = NSStringFromClass([v class]);
+        if ([name isEqualToString:@"CodaPassthroughView"] ||
+            [name isEqualToString:@"CodaBarHostView"]) return YES;
+    }
+    return NO;
+}
+
+/// v1.27: is this a native tab-bar platter? Both platter classes
+/// must be skipped as candidates AND as subtrees: the full platter
+/// (398x62) matches accessory geometry and its buttons carry
+/// images + labels, so it passes the content check too. The v9
+/// "never descend into the tab bar" rule is replaced by this:
+/// descend into the tab bar, but never return (or descend into)
+/// a platter.
+- (BOOL)isPlatterView:(UIView *)view {
+    if (!view) return NO;
+    NSString *name = NSStringFromClass([view class]);
+    return [name hasSuffix:@"_UITabBarPlatterView"] ||
+           [name hasSuffix:@"_UITabBarItemPlatterView"];
+}
+
 /// Recursive locate: walk the whole subtree of the tab bar
 /// controller's view (the accessory may sit inside a wrapper, or
 /// inside the tab bar itself). Geometry is checked against the
@@ -2808,12 +2875,16 @@ static NSString *CodaShortClassName(Class cls) {
 - (UIView *)locateAccessoryFromView:(UIView *)view topContainer:(UIView *)topContainer includeHidden:(BOOL)includeHidden {
     for (UIView *sub in view.subviews) {
         if (!includeHidden && sub.hidden) continue;
-        // v9: NEVER descend into the tab bar. Its background view
-        // matches the accessory's geometry (bottom-anchored,
-        // ~50pt tall, full width) and used to be returned instead
-        // of the real accessory — which put the scrollCollapse
-        // subtitle over the tab bar's 探索 item (v8 bug).
-        if ([sub isKindOfClass:[UITabBar class]]) continue;
+        // v1.27: skip the plugin's own bar (its row matches the
+        // accessory's geometry AND content) and skip platter
+        // subtrees (the full platter matches both too). The old
+        // v9 rule skipped the whole tab bar, which also hid an
+        // accessory nested inside it — the v17 note admits the
+        // locator could never reach one there. The tab bar itself
+        // is never a candidate (viewLooksLikeAccessoryGeometry
+        // rejects it), but its other children are now searched.
+        if ([self isPluginOwnedView:sub]) continue;
+        if ([self isPlatterView:sub]) continue;
         if ([self viewLooksLikeAccessory:sub inContainer:topContainer]) return sub;
         UIView *deeper = [self locateAccessoryFromView:sub topContainer:topContainer includeHidden:includeHidden];
         if (deeper) return deeper;
@@ -2913,9 +2984,14 @@ static NSString *CodaShortClassName(Class cls) {
 - (UIView *)locateAccessoryByGeometryFromView:(UIView *)view topContainer:(UIView *)topContainer includeHidden:(BOOL)includeHidden {
     for (UIView *sub in view.subviews) {
         if (!includeHidden && sub.hidden) continue;
-        // Same skip as the main locator: never descend into the
-        // tab bar — its background matches the geometry.
-        if ([sub isKindOfClass:[UITabBar class]]) continue;
+        // v1.27: same skips as the content locator — the plugin's
+        // own bar, and platter subtrees. The tab bar itself is
+        // searched now (an accessory nested inside it was
+        // unreachable before); the tab bar can never be returned
+        // as a candidate (its geometry fails), and the platter
+        // inside it is skipped above.
+        if ([self isPluginOwnedView:sub]) continue;
+        if ([self isPlatterView:sub]) continue;
         if ([self viewLooksLikeAccessoryGeometry:sub inContainer:topContainer] &&
             [self subtreeContainsControlOrTapGesture:sub]) return sub;
         UIView *deeper = [self locateAccessoryByGeometryFromView:sub topContainer:topContainer includeHidden:includeHidden];
@@ -4216,8 +4292,16 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         dispatch_async(dispatch_get_main_queue(), ^{ [self performPlayerAction:action]; });
         return;
     }
+    // v1.27: locate the accessory first (window-wide if needed) so
+    // the accessibility-first path works even when the cached
+    // accessoryView is nil — on other users' builds it was nil and
+    // both the swipe and the tap died there.
+    [self ensureAccessoryView];
     BOOL done = [self activateAccessoryButtonForAction:action];
-    if (!done && CodaResolvePlayerAddresses()) {
+    NSString *route = nil;
+    if (done) {
+        route = @"acc";
+    } else if (CodaResolvePlayerAddresses()) {
         id svc = CodaPlayerServiceInstance();
         if (svc) {
             if (action == 0) {
@@ -4228,8 +4312,21 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
                 CodaPlayerCallBool(gPlayerAdvanceNextAddr, svc, YES);
             }
             done = YES;
+            route = @"direct";
         }
     }
+    // v1.27: log which route ran (act 0 = play/pause, 1 = right
+    // swipe / previous, 2 = left swipe / next), whether the
+    // accessory was located, whether the direct path is available,
+    // and the app build — so a "none" on someone else's Coda
+    // version can be told apart from a broken path on the owner's
+    // build. The direct path itself is unchanged: build-15
+    // hard-coded addresses are never used on any other build.
+    NSString *dir = (action == 2) ? @"L(next)" : (action == 1) ? @"R(prev)" : @"toggle";
+    [self diagLog:@"PLAY act=%ld dir=%@ route=%@ acc=%@ direct=%d ver=%@",
+        (long)action, dir, route ?: @"none",
+        self.accessoryView ? @"Y" : @"N", (int)gDirectPlaybackAvailable,
+        [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"?"];
     // If neither route worked, do nothing — never call an unverified
     // address. Let Now Playing info catch up, then refresh the display.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
@@ -4314,6 +4411,33 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     }
 }
 
+/// v1.27: window-wide accessory search. Tries the content tier on
+/// every window (key window first), then the geometry tier. The
+/// plugin's own bar row is excluded by the locators themselves
+/// (isPluginOwnedView), so this can never return the capsule row
+/// as the accessory. Trigger points are always computed from the
+/// returned accessory's own frame — never hard-coded coordinates
+/// (windows are 414 / 420 / 440pt wide on different devices).
+- (UIView *)locateAccessoryAcrossWindows {
+    NSArray<UIWindow *> *windows = [UIApplication sharedApplication].windows;
+    if (!windows.count) return nil;
+    NSMutableArray<UIWindow *> *ordered = [NSMutableArray array];
+    UIWindow *key = [self keyWindow];
+    if (key) [ordered addObject:key];
+    for (UIWindow *win in windows) {
+        if (win != key) [ordered addObject:win];
+    }
+    for (UIWindow *win in ordered) {
+        UIView *found = [self locateAccessoryInView:win];
+        if (found) return found;
+    }
+    for (UIWindow *win in ordered) {
+        UIView *found = [self locateAccessoryByGeometryInView:win];
+        if (found) return found;
+    }
+    return nil;
+}
+
 /// The located accessory, re-locating it if it was never found (the
 /// accessory may appear after Safari style was first applied, and in
 /// original/scrollCollapse hideAccessory never ran, so accessoryView
@@ -4322,10 +4446,27 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     UIView *acc = self.accessoryView;
     if (acc && acc.window) return acc;
     UITabBarController *tabs = self.tabBarController;
-    if (!tabs || !tabs.view) return nil;
-    UIView *found = [self locateAccessoryInView:tabs.view];
-    if (found) self.accessoryView = found;
-    return found;
+    if (tabs && tabs.view) {
+        UIView *found = [self locateAccessoryInView:tabs.view];
+        if (!found) found = [self locateAccessoryByGeometryInView:tabs.view];
+        if (found) {
+            self.accessoryView = found;
+            return found;
+        }
+    }
+    // v1.27: the accessory may live outside tabs.view (another
+    // container in the key window, or nested in the tab bar). Search
+    // window-wide, plugin views excluded — a stale nil here used to
+    // kill every tap route and every swipe's accessibility path.
+    UIView *winFound = [self locateAccessoryAcrossWindows];
+    if (winFound) {
+        self.accessoryView = winFound;
+        [self diagLog:@"ACC located via window: %@ %.0fx%.0f",
+            NSStringFromClass([winFound class]),
+            winFound.bounds.size.width, winFound.bounds.size.height];
+        return winFound;
+    }
+    return nil;
 }
 
 /// Manual hit-test that ignores alpha (v7): UIKit's hitTest returns
@@ -4406,6 +4547,19 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         // only; the track area is still tappable even with no
         // content, and that is what the tap has to trigger.
         accessory = [self locateAccessoryByGeometryInView:tabs.view];
+    }
+    if (!accessory) {
+        // v1.27: the accessory may live outside tabs.view — search
+        // the key window (plugin views excluded, so the plugin's
+        // own capsule row can never be returned here). The
+        // 2026-12-11 logs proved the narrow locate misses it on
+        // several devices while a window-wide search reaches it.
+        accessory = [self locateAccessoryAcrossWindows];
+        if (accessory) {
+            [self diagLog:@"TAP reveal acc via window: %@ %.0fx%.0f",
+                NSStringFromClass([accessory class]),
+                accessory.bounds.size.width, accessory.bounds.size.height];
+        }
     }
     if (accessory) {
         self.accessoryView = accessory;
