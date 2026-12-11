@@ -1071,16 +1071,61 @@ static const void *CodaMachOFileOffsetToPointer(const struct mach_header_64 *hea
     return NULL;
 }
 
-/// Fetch the main executable's symbol table. Returns NO if the binary
+/// v1.27 fix #7: WHICH dyld image is the Coda executable?
+/// Everything that reads the Coda binary — LC_SYMTAB, segment
+/// ranges, slide — used to assume image 0 (the main executable).
+/// That is true on a normal install (CodaIOS is image 0), but
+/// under LiveContainer image 0 is LiveContainer itself: Coda is
+/// loaded as a guest image, so the old code read LiveContainer's
+/// binary (no CodaCore symbols, wrong segment ranges) and the
+/// direct path died with resolve=fb18-segment — while tap and
+/// accessibility still worked, because they never touch the
+/// binary. Scan the dyld image list for the image whose path ends
+/// in "CodaIOS" (or lives inside a CodaIOS.app bundle); fall back
+/// to image 0 when no such image is loaded. Cached — the image
+/// list is fixed by the time the plugin runs. gCodaImageDesc
+/// names the image in the PLAY log so a failure on someone else's
+/// install shows which image was actually read.
+static char gCodaImageDesc[96];
+static uint32_t gCodaImageIndexCached = 0;
+static BOOL gCodaImageIndexResolved = NO;
+
+static uint32_t CodaCodaImageIndex(void) {
+    if (gCodaImageIndexResolved) return gCodaImageIndexCached;
+    gCodaImageIndexResolved = YES;
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (!name) continue;
+        const char *base = strrchr(name, '/');
+        base = base ? base + 1 : name;
+        if (strcmp(base, "CodaIOS") == 0 || strstr(name, "CodaIOS.app") != NULL) {
+            gCodaImageIndexCached = i;
+            snprintf(gCodaImageDesc, sizeof(gCodaImageDesc), "%s#%u", base, i);
+            return i;
+        }
+    }
+    gCodaImageIndexCached = 0;
+    const char *name0 = _dyld_get_image_name(0);
+    const char *base0 = "?";
+    if (name0) {
+        const char *slash = strrchr(name0, '/');
+        base0 = slash ? slash + 1 : name0;
+    }
+    snprintf(gCodaImageDesc, sizeof(gCodaImageDesc), "%s#0(fb)", base0);
+    return 0;
+}
+
+/// Fetch the Coda executable's symbol table. Returns NO if the binary
 /// is stripped (no LC_SYMTAB) or the tables cannot be mapped.
 static BOOL CodaMainBinarySymtab(const struct nlist_64 **outSymbols,
                                  const char **outStrings,
                                  uint32_t *outCount,
                                  uint32_t *outStrsize,
                                  uintptr_t *outSlide) {
-    const struct mach_header_64 *header = (const struct mach_header_64 *)_dyld_get_image_header(0);
+    const struct mach_header_64 *header = (const struct mach_header_64 *)_dyld_get_image_header(CodaCodaImageIndex());
     if (!header || header->magic != MH_MAGIC_64) return NO;
-    uintptr_t slide = (uintptr_t)_dyld_get_image_vmaddr_slide(0);
+    uintptr_t slide = (uintptr_t)_dyld_get_image_vmaddr_slide(CodaCodaImageIndex());
     uintptr_t cursor = (uintptr_t)(header + 1);
     struct symtab_command *symtab = NULL;
     for (uint32_t i = 0; i < header->ncmds; i++) {
@@ -1100,14 +1145,14 @@ static BOOL CodaMainBinarySymtab(const struct nlist_64 **outSymbols,
     return YES;
 }
 
-/// Range of a named segment in the main executable image, in runtime
+/// Range of a named segment in the Coda executable image, in runtime
 /// addresses (vmaddr + slide .. vmaddr + vmsize + slide). v5.
 static BOOL CodaMainImageSegmentRange(const char *segName,
                                       uintptr_t *outStart,
                                       uintptr_t *outEnd) {
-    const struct mach_header_64 *header = (const struct mach_header_64 *)_dyld_get_image_header(0);
+    const struct mach_header_64 *header = (const struct mach_header_64 *)_dyld_get_image_header(CodaCodaImageIndex());
     if (!header || header->magic != MH_MAGIC_64) return NO;
-    uintptr_t slide = (uintptr_t)_dyld_get_image_vmaddr_slide(0);
+    uintptr_t slide = (uintptr_t)_dyld_get_image_vmaddr_slide(CodaCodaImageIndex());
     uintptr_t cursor = (uintptr_t)(header + 1);
     for (uint32_t i = 0; i < header->ncmds; i++) {
         struct load_command *lc = (struct load_command *)cursor;
@@ -1265,7 +1310,7 @@ static BOOL CodaResolvePlayerAddresses(void) {
         kPlayerPreviousVMAddr != 0 &&
         kPlayerAdvanceNextVMAddr != 0 &&
         kPlayerServiceMetadataVMAddr != 0) {
-        uintptr_t slide = (uintptr_t)_dyld_get_image_vmaddr_slide(0);
+        uintptr_t slide = (uintptr_t)_dyld_get_image_vmaddr_slide(CodaCodaImageIndex());
         uintptr_t fbStorage = kPlayerServiceStorageVMAddr + slide;
         uintptr_t fbToggle = kPlayerTogglePlayPauseVMAddr + slide;
         uintptr_t fbPrev = kPlayerPreviousVMAddr + slide;
@@ -1301,7 +1346,7 @@ static BOOL CodaResolvePlayerAddresses(void) {
         kPlayerPreviousVMAddr18 != 0 &&
         kPlayerAdvanceNextVMAddr18 != 0 &&
         kPlayerServiceMetadataVMAddr18 != 0) {
-        uintptr_t slide = (uintptr_t)_dyld_get_image_vmaddr_slide(0);
+        uintptr_t slide = (uintptr_t)_dyld_get_image_vmaddr_slide(CodaCodaImageIndex());
         uintptr_t fbStorage = kPlayerServiceStorageVMAddr18 + slide;
         uintptr_t fbToggle = kPlayerTogglePlayPauseVMAddr18 + slide;
         uintptr_t fbPrev = kPlayerPreviousVMAddr18 + slide;
@@ -1451,7 +1496,7 @@ static uintptr_t CodaResolveRefreshAddress(void) {
     if (!addr) {
         NSString *version = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"];
         if ([version isEqualToString:kCodaBundleVersion] && kPlayerRefreshVMAddr != 0) {
-            uintptr_t slide = (uintptr_t)_dyld_get_image_vmaddr_slide(0);
+            uintptr_t slide = (uintptr_t)_dyld_get_image_vmaddr_slide(CodaCodaImageIndex());
             addr = kPlayerRefreshVMAddr + slide;
         }
     }
@@ -4687,6 +4732,10 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         dispatch_async(dispatch_get_main_queue(), ^{ [self performPlayerAction:action]; });
         return;
     }
+    // v1.27 fix #7: warm the Coda image lookup so the PLAY log can
+    // name the image that was actually read (LiveContainer loads
+    // Coda as a guest image, not image 0).
+    (void)CodaCodaImageIndex();
     // v1.27: locate the accessory first (window-wide if needed) so
     // the accessibility-first path works even when the cached
     // accessoryView is nil — on other users' builds it was nil and
@@ -4723,11 +4772,11 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     // build. The direct path itself is unchanged: build-15
     // hard-coded addresses are never used on any other build.
     NSString *dir = (action == 2) ? @"L(next)" : (action == 1) ? @"R(prev)" : @"toggle";
-    [self diagLog:@"PLAY act=%ld dir=%@ route=%@ acc=%@ direct=%d ver=%@ resolve=%@",
+    [self diagLog:@"PLAY act=%ld dir=%@ route=%@ acc=%@ direct=%d ver=%@ resolve=%@ img=%s",
         (long)action, dir, route ?: @"none",
         self.accessoryView ? @"Y" : @"N", (int)gDirectPlaybackAvailable,
         [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"?",
-        gPlayerResolveFailReason ?: @"ok"];
+        gPlayerResolveFailReason ?: @"ok", gCodaImageDesc];
     // If neither route worked, do nothing — never call an unverified
     // address. Let Now Playing info catch up, then refresh the display.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
