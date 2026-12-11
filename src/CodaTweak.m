@@ -6567,8 +6567,6 @@ static void Tick(void) {
     if (!gLyrics.count) return;
     double elapsed = [info[MPNowPlayingInfoPropertyElapsedPlaybackTime] doubleValue];
     double rate = [info[MPNowPlayingInfoPropertyPlaybackRate] doubleValue];
-    NSDate *ts = info[MPNowPlayingInfoPropertyDefaultPlaybackRate] ? nil : nil;
-    (void)ts;
     // nowPlayingInfo 的 elapsed 是上次更新时的值，用速率粗略推进（误差由 0.5s tick 修正）
     static double lastElapsed, lastWall;
     double wall = CACurrentMediaTime();
