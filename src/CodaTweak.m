@@ -89,6 +89,34 @@
 //  定位器，找到了含 tab 栏的高 wrapper 按到了探索；这版
 //  只用严格层 + 结构层，结构层拒含 tab 栏的子树，所以按
 //  不到 tab 键。触发和恢复抽成 helper，同步和重试共用。
+//  v1.27 点按修法 #4（2026-12-11，主人报“点按会闪一下，
+//  还是没进播放页”，14:09 日志：三次点按全是 ACC 四层全
+//  `-`、重试 FAILED，acc=0x110c46400 不是空——缓存指着已
+//  detach 的旧 accessory）：定位器这条路走到头了，上一
+//  轮自己写的判断条件成立，不再加第五层搜索。先把符号表
+//  全量解析了 beta1 和 beta3 两个二进制确认两条路：
+//  （a）showNowPlaying 只有 getter（beta1 0x1004b66b4、
+//  beta3 0x100579190），没有 setter，也没有别的
+//  open/present 方法（PlayerService、NowPlayingManager、
+//  IOSNowPlayingPresentation 都没有；小播放器的点按是
+//  Button 的 action 闭包，没法直接调）；（b）只有
+//  refreshPlaybackPresentation 可直接调（beta1
+//  0x1004dddd4、beta3 0x1005ac1bc，两个版本同名）——手
+//  工反汇编过，它只采样播放时钟、读当前时间、更新歌词
+//  游标、不碰播放/暂停/切歌，而且 App 自己每次场景切换
+//  都调它。修法两部分：（1）直接点按路——不再搜
+//  accessory，对着窗口直接在点按点和 tab 栏上方几
+//  个探测点做忽略 alpha 的 frame 点按，压到哪个 UIControl
+//  就按哪个；但先整条祖先链检查，凡是 tab 栏铬（tab 栏
+//  本身/platter/tab 键）、滚动视图（列表行）、插件自己
+//  的 view 就跳过这个探测点，绝不按 tab 键、不按歌曲行；
+//  没有 UIControl 时再试祖先自己的点按手势（只试命中点
+//  往上三层，不扫子树）。每次命中都记日志（类名+frame），
+//  失败也能证明手指下面到底是什么。（2）刷新触发——
+//  locate 和直接点按都失败后，调一次
+//  refreshPlaybackPresentation（走同一条汇编跳板+单例
+//  校验+面包屑），逼 SwiftUI 重新渲染播放展示，再让
+//  0.15s 重试重新定位。点按仍然不开始播放、不切歌。
 //
 //  v4 fixes (2026-12-09, user report on v3):
 //   1. Settings entry never appeared: v3's Settings detection only
@@ -882,6 +910,22 @@ static const char * const kPlayerServiceNextPrefix = "_$s8CodaCore13PlayerServic
 static const char * const kPlayerServiceNextContains = "advanceToNext";
 static const char * const kPlayerServiceNextSuffix = "13userInitiatedySb_tF";
 
+/// v1.27 fix #4: PlayerService.refreshPlaybackPresentation() —
+/// re-render trigger for the reveal when the accessory cannot be
+/// located at all. Hand-decoded from beta3 (0x1005ac1bc): it only
+/// samples the playback clock, reads the live playback time,
+/// updates the lyrics cursor and restarts lyrics transitions —
+/// NO play/pause/seek/track change, and the app itself calls it on
+/// every scene-phase change (its only BL caller is a
+/// PlaybackLifecycle.body ScenePhase closure). The mangled name
+/// has NO file hash, so it is identical on beta1 (0x1004dddd4)
+/// and beta3 (0x1005ac1bc) — runtime lookup by exact name works
+/// on both. (showNowPlaying has a getter ONLY on both builds —
+/// beta1 0x1004b66b4, beta3 0x100579190 — no setter, no other
+/// open/present method; the mini-player tap is a Button action
+/// closure, not callable. Verified by full LC_SYMTAB parse.)
+static const char * const kPlayerServiceRefreshSymbol = "_$s8CodaCore13PlayerServiceC27refreshPlaybackPresentationyyF";
+
 /// Type-metadata accessor for PlayerService (v1.27 crash fix #2):
 /// used to verify that the pointer read from the shared storage
 /// really is a PlayerService instance before any direct call.
@@ -900,6 +944,7 @@ static const uintptr_t kPlayerTogglePlayPauseVMAddr = 0x1004b156cULL;
 static const uintptr_t kPlayerPreviousVMAddr       = 0x1004b1fa0ULL;
 static const uintptr_t kPlayerAdvanceNextVMAddr    = 0x1004c271cULL; // advanceToNext(userInitiated:)
 static const uintptr_t kPlayerServiceMetadataVMAddr = 0x1004f8f50ULL; // metadata accessor (Ma), build 15 only
+static const uintptr_t kPlayerRefreshVMAddr          = 0x1004dddd4ULL; // refreshPlaybackPresentation, build 15 only (v1.27 fix #4)
 
 // Geometry, measured from Apple Music's collapsed bar (beta2, build 23).
 static const CGFloat kBarHeight = 49.0;          // middle capsule height
@@ -958,6 +1003,13 @@ static uintptr_t gPlayerAdvanceNextAddr = 0;
 static BOOL gPlayerAddressesResolved = NO;
 static BOOL gDirectPlaybackAvailable = NO;
 static uintptr_t gPlayerMetadataAccessorAddr = 0;
+/// v1.27 fix #4: refreshPlaybackPresentation, resolved INDEPENDENTLY
+/// of the three playback addresses above — it must never gate the
+/// direct playback path, and the playback path must never gate it:
+/// if refresh cannot be resolved, the refresh step is skipped and
+/// the reveal proceeds to the 0.15s retry as before.
+static uintptr_t gPlayerRefreshAddr = 0;
+static BOOL gPlayerRefreshResolved = NO;
 
 /// v19: stale-rate guard state for the capsule play/pause icon.
 /// MPNowPlayingInfoCenter can hold the PREVIOUS session's info
@@ -1310,6 +1362,30 @@ static void CodaPlayerCallBool(uintptr_t runtimeAddr, id svc, BOOL arg) {
     if (!svc || runtimeAddr == 0) return;
     if (!CodaIsValidPlayerService(svc)) return;
     CodaSwiftCallBool(runtimeAddr, svc, arg);
+}
+
+/// Resolve refreshPlaybackPresentation's runtime address, once.
+/// (v1.27 fix #4.) Runtime symbol lookup first — the mangled name
+/// has no file hash, so it is identical on beta1 and beta3.
+/// Build-15 hard-coded address only when the running build really
+/// is build 15, and only inside the __TEXT segment. 0 = could not
+/// resolve (the refresh step is then skipped; the reveal proceeds
+/// to the 0.15s retry exactly as before). Deliberately separate
+/// from CodaResolvePlayerAddresses so a failure here never gates
+/// the three direct playback calls, and vice versa.
+static uintptr_t CodaResolveRefreshAddress(void) {
+    if (gPlayerRefreshResolved) return gPlayerRefreshAddr;
+    gPlayerRefreshResolved = YES;
+    uintptr_t addr = CodaLookupSymbolInMainBinary(kPlayerServiceRefreshSymbol);
+    if (!addr) {
+        NSString *version = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"];
+        if ([version isEqualToString:kCodaBundleVersion] && kPlayerRefreshVMAddr != 0) {
+            uintptr_t slide = (uintptr_t)_dyld_get_image_vmaddr_slide(0);
+            addr = kPlayerRefreshVMAddr + slide;
+        }
+    }
+    if (addr && CodaAddressIsInTextSegment(addr)) gPlayerRefreshAddr = addr;
+    return gPlayerRefreshAddr;
 }
 
 #pragma mark - iOS 26 tab-bar hiding (runtime, no compile-time reference)
@@ -1677,6 +1753,11 @@ static NSString *CodaShortClassName(Class cls) {
 // persisted log switch, and the foreground auto-tap (plus its
 // button collector and the portrait check it uses).
 - (NSString *)diagLogFullText;
+// v1.27 fix #4: direct window hit-test route + refresh trigger
+// (defined below their caller openNowPlayingViaRevealAtPoint:).
+- (BOOL)isTabBarChromeView:(UIView *)view;
+- (BOOL)openNowPlayingViaDirectHitTestAtPoint:(CGPoint)pointInWindow inWindow:(UIWindow *)window;
+- (BOOL)refreshPlaybackPresentationForReveal;
 // v1.27 crash fix #2: breadcrumbs — one ring-log line that bypasses
 // the log switch (so a previous run's last action survives even
 // when the switch was off), and the two NSUserDefaults writers.
@@ -2399,11 +2480,13 @@ static NSString *CodaShortClassName(Class cls) {
 
 /// Persist what the next direct PlayerService call is about to act
 /// on (v1.27 crash fix #2). Called in performPlayerAction before
-/// the call; CodaTweakInit logs it on the next launch. Deliberately
-/// does NOT message the service object — only its pointer — because
-/// this runs before validation, so the pointer may be anything.
+/// the call, and in refreshPlaybackPresentationForReveal (v1.27
+/// fix #4, action 3) before the refresh call; CodaTweakInit logs
+/// it on the next launch. Deliberately does NOT message the
+/// service object — only its pointer — because this runs before
+/// validation, so the pointer may be anything.
 - (void)writePlayerCallBreadcrumbWithAction:(NSInteger)action service:(id)svc {
-    uintptr_t fn = (action == 0) ? gPlayerToggleAddr : (action == 1) ? gPlayerPreviousAddr : gPlayerAdvanceNextAddr;
+    uintptr_t fn = (action == 0) ? gPlayerToggleAddr : (action == 1) ? gPlayerPreviousAddr : (action == 3) ? gPlayerRefreshAddr : gPlayerAdvanceNextAddr;
     [[NSUserDefaults standardUserDefaults] setObject:@{
         @"act": @(action),
         @"fn": [NSString stringWithFormat:@"0x%llx", (unsigned long long)fn],
@@ -4885,6 +4968,28 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         return triggered;
     }
 
+    // v1.27 fix #4: the locate found nothing on any tier — do NOT
+    // add another search tier (the 14:09 log proved the accessory
+    // is either absent or unrecognisable after dismissal).
+    // Instead, hit-test the window directly at the tap point and
+    // just above the tab bar and press whatever UIControl is
+    // actually under the finger (tab chrome / list cells / the
+    // plugin's own bar are skipped inside that route). If that
+    // also fails, ask the app to re-render the playback
+    // presentation (refreshPlaybackPresentation — clock + lyrics
+    // only, no playback change) and let the 0.15s retry below
+    // re-locate: SwiftUI may rebuild the accessory on the next
+    // render pass.
+    if ([self openNowPlayingViaDirectHitTestAtPoint:pointInWindow inWindow:window]) {
+        [self restoreAfterRevealWithTabs:tabs tabBarWasHidden:tabBarWasHidden accessoryAlpha:accessoryAlpha accessoryWasHidden:accessoryWasHidden capsuleWasHidden:capsuleWasHidden];
+        return YES;
+    }
+    if ([self refreshPlaybackPresentationForReveal]) {
+        [self diagLog:@"TAP refresh presentation called"];
+    } else {
+        [self diagLog:@"TAP refresh presentation unavailable"];
+    }
+
     // v1.27 (third pass): the sync locate found nothing on any
     // tier. The accessory may only be re-added / re-populated by
     // SwiftUI on the next run-loop turn after the tab bar became
@@ -4897,7 +5002,11 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     // pressed Explore. This retry uses only the strict tiers +
     // the floating-bar structural tier above, and the structural
     // tier rejects any view whose subtree contains a UITabBar —
-    // so it can never press a tab button.
+    // so it can never press a tab button. v1.27 fix #4: the retry
+    // also tries the direct window hit-test (after the refresh
+    // call in the sync path), with the same tab-chrome / scroll
+    // view / plugin-bar guards, so a re-rendered but still
+    // unrecognisable accessory can still be pressed.
     self.revealRetryPending = YES;
     __weak CodaTweakManager *weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -4931,6 +5040,12 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
                 NSStringFromClass([retryAccessory class]),
                 retryAccessory.bounds.size.width, retryAccessory.bounds.size.height];
             retryTriggered = [strongSelf triggerAccessory:retryAccessory atPoint:pointInWindow inWindow:retryWindow];
+        } else if ([strongSelf openNowPlayingViaDirectHitTestAtPoint:pointInWindow inWindow:retryWindow]) {
+            // v1.27 fix #4: the refresh call in the sync path may
+            // have re-rendered the accessory by now — press
+            // whatever is actually under the finger, even though
+            // the locator still cannot recognise it.
+            retryTriggered = YES;
         }
         [strongSelf restoreAfterRevealWithTabs:retryTabs tabBarWasHidden:tabBarWasHidden accessoryAlpha:accessoryAlpha accessoryWasHidden:accessoryWasHidden capsuleWasHidden:capsuleWasHidden];
         if (retryTriggered) {
@@ -5018,6 +5133,153 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         }
     }
     if (self.barHost) self.barHost.hidden = capsuleWasHidden;
+}
+
+/// v1.27 fix #4: is this view part of the tab bar's own chrome
+/// (the tab bar itself, a platter, or a tab button)? The direct
+/// hit-test route must never press tab chrome — it would switch
+/// tabs (the fifth v1.26 redo pressed Explore this way). Note the
+/// tab-bar CONTAINER (_UITabBarContainerView) is deliberately NOT
+/// chrome: the accessory may live inside it as a sibling of the
+/// tab bar, so only the bar / platter / buttons themselves are
+/// excluded.
+- (BOOL)isTabBarChromeView:(UIView *)view {
+    if (!view) return NO;
+    if ([view isKindOfClass:[UITabBar class]]) return YES;
+    if ([self isPlatterView:view]) return YES;
+    NSString *name = NSStringFromClass([view class]);
+    if ([name containsString:@"_UITabButton"]) return YES;
+    return NO;
+}
+
+/// v1.27 fix #4: open Now Playing WITHOUT locating the accessory
+/// first. The 2026-12-11 14:09 log proved the locator route is
+/// exhausted: after dismissing Now Playing, all four tiers
+/// (content / geometry / structural / relaxed) return `-` in every
+/// window, the 0.15s retry also fails, and the tap only flashes
+/// the tab bar. The accessory is either genuinely absent from the
+/// hierarchy or sitting somewhere no tier recognises — adding a
+/// fifth tier would be guessing. But the user's finger is ON the
+/// capsule, and the capsule sits where the accessory sits (the
+/// native mini player floats just above the tab bar): so hit-test
+/// the WINDOW directly at the tap point and just above the tab bar
+/// with the alpha-ignoring frame walk (manualHitTestInView: —
+/// UIKit's hitTest returns nil for alpha < 0.01, and the accessory
+/// is alpha 0 in Safari mode), and press whatever UIControl is
+/// actually there. Every probe point is first checked against its
+/// WHOLE ancestor chain: if any ancestor is tab chrome (tab bar /
+/// platter / tab button), a scroll view (a list cell), or the
+/// plugin's own bar, the point is skipped — pressing there would
+/// switch tabs or press a song row. Only a control OUTSIDE all of
+/// those is the accessory's track button. If there is no UIControl,
+/// each ancestor's OWN tap gestures are tried (hit + up to 3
+/// ancestors, never a subtree walk — that could fire a tab
+/// button's gesture). Every hit is logged (class + frame), so a
+/// failed tap still proves what is actually under the finger: a
+/// tab button means the accessory is truly absent; accessory
+/// content means the trigger itself failed.
+/// The safe track point is the user's tap point when it falls in
+/// the track-summary area (left ~70% of the width); otherwise the
+/// 25%-width point at the tap's height — never the transport area
+/// (right ~30%), which would press play/pause instead.
+/// Probe Y values: the tap point itself, then a scan above the tab
+/// bar (the accessory floats just above it) in 8pt steps.
+/// Never starts playback, never changes track.
+- (BOOL)openNowPlayingViaDirectHitTestAtPoint:(CGPoint)pointInWindow inWindow:(UIWindow *)window {
+    if (!window) return NO;
+    UITabBarController *tabs = self.tabBarController;
+    CGFloat tabBarTop = 0;
+    if (tabs && tabs.tabBar) {
+        CGRect f = [tabs.tabBar convertRect:tabs.tabBar.bounds toView:window];
+        if (f.size.height > 0) tabBarTop = CGRectGetMinY(f);
+    }
+    if (tabBarTop <= 0) tabBarTop = window.bounds.size.height - 83.0;
+    CGFloat w = window.bounds.size.width;
+    CGFloat x = pointInWindow.x;
+    if (x < 0 || x > w * 0.7) x = w * 0.25;
+    CGFloat probeYs[8];
+    NSInteger probeCount = 0;
+    probeYs[probeCount++] = pointInWindow.y;
+    for (CGFloat y = tabBarTop - 12; y > tabBarTop - 64 && probeCount < 8; y -= 8) {
+        probeYs[probeCount++] = y;
+    }
+    for (NSInteger i = 0; i < probeCount; i++) {
+        CGFloat y = probeYs[i];
+        if (y < 0 || y >= window.bounds.size.height) continue;
+        CGPoint p = CGPointMake(x, y);
+        UIView *hit = [self manualHitTestInView:window point:p];
+        if (!hit) continue;
+        [self diagLog:@"TAP direct hit %@ (%.0fx%.0f @y=%.0f) hid=%d a=%.1f at (%.0f,%.0f)",
+            NSStringFromClass([hit class]), hit.bounds.size.width, hit.bounds.size.height,
+            [hit convertPoint:CGPointZero toView:window].y, (int)hit.hidden, hit.alpha, p.x, p.y];
+        // Is the hit inside tab chrome / a scroll view / the
+        // plugin's own bar? If so, this probe point cannot be the
+        // accessory — skip it (do NOT press, do NOT fire gestures).
+        UIView *a = hit;
+        BOOL forbidden = NO;
+        while (a && a != window) {
+            if ([self isTabBarChromeView:a] || [a isKindOfClass:[UIScrollView class]] || [self isPluginOwnedView:a]) { forbidden = YES; break; }
+            a = a.superview;
+        }
+        if (forbidden) continue;
+        // Walk up to a UIControl and press it.
+        UIView *v = hit;
+        while (v && v != window) {
+            if ([v isKindOfClass:[UIControl class]]) {
+                UIControl *control = (UIControl *)v;
+                if (control.enabled) {
+                    [control sendActionsForControlEvents:UIControlEventTouchUpInside];
+                    [self diagLog:@"TAP OK via direct-hit %@ at (%.0f,%.0f)", NSStringFromClass([control class]), p.x, p.y];
+                    return YES;
+                }
+                break;
+            }
+            v = v.superview;
+        }
+        // No UIControl above the hit: the track area may be a
+        // SwiftUI onTapGesture instead of a Button. Try each
+        // ancestor's OWN tap gestures (hit + up to 3 ancestors —
+        // the gesture for the track area is within a few levels
+        // of the hit leaf; never a subtree walk).
+        v = hit;
+        for (NSInteger level = 0; level < 4 && v && v != window; level++) {
+            for (UIGestureRecognizer *gr in v.gestureRecognizers) {
+                if ([gr isKindOfClass:[UITapGestureRecognizer class]] && gr.enabled) {
+                    if ([self fireGestureRecognizer:gr]) {
+                        [self diagLog:@"TAP OK via direct-hit-gesture %@ at (%.0f,%.0f)", NSStringFromClass([v class]), p.x, p.y];
+                        return YES;
+                    }
+                }
+            }
+            v = v.superview;
+        }
+    }
+    return NO;
+}
+
+/// v1.27 fix #4: call PlayerService.refreshPlaybackPresentation()
+/// through the Swift trampoline (self in x20) after the same
+/// singleton validation as the other direct calls, with a
+/// breadcrumb (action 3) written first. Returns YES if it was
+/// actually called. Decoded from beta3: it only samples the
+/// playback clock, reads the live playback time, updates the
+/// lyrics cursor and restarts lyrics transitions — no play/pause,
+/// seek or track change — and the app itself calls it on every
+/// scene-phase change, so it is a safe re-render trigger: if the
+/// accessory was rebuilt by SwiftUI but not yet re-attached, the
+/// 0.15s retry after this call may find it. The address is
+/// resolved independently (CodaResolveRefreshAddress) so a
+/// failure here never gates the direct playback path.
+- (BOOL)refreshPlaybackPresentationForReveal {
+    uintptr_t addr = CodaResolveRefreshAddress();
+    if (!addr) return NO;
+    if (!CodaResolvePlayerAddresses()) return NO;
+    id svc = CodaPlayerServiceInstance();
+    if (!svc) return NO;
+    [self writePlayerCallBreadcrumbWithAction:3 service:svc];
+    if (!CodaIsValidPlayerService(svc)) return NO;
+    CodaSwiftCallVoid(addr, svc);
+    return YES;
 }
 
 /// Route 1: hit-test the accessory's track-summary area and press the
