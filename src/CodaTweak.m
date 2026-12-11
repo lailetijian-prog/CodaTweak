@@ -52,6 +52,19 @@
 //  就对着 cell 乱按。修法：两个生产定位器跳过 UIScrollView 子树
 //  （诊断定位器和 v17 横扫本来就跳过），主窗口搜索只搜主窗口，
 //  不再扫全部窗口。版本号保持 v1.27（没发过 Release）。
+//  v1.27 闪退修复 #2（2026-12-11，主人发来系统崩溃日志
+//  CodaIOS-2026-12-11-124128.ips，左滑切歌崩在
+//  PlayerService.advanceToNext 里读 @Published 属性时
+//  retain(0x2)）：上面那个定位器修法没修对，真正的原因是
+//  调用约定错了——Swift 方法的 self 在 x20，不在 x0，插件
+//  用 C 函数指针 fn(svc, YES) 是 x0=self、x1=Bool，x20 留
+//  的是垃圾，方法拿垃圾当 self 读属性就崩（函数地址
+//  0x100588438 和单例存储 0x1010295b0 都是对的，.ips 也
+//  证实了）。修法：直接调的三条路（播放/暂停、上一首、
+//  下一首）改走汇编跳板（self 进 x20、参数进 x0），调用前
+//  用类型元数据校验单例是真的 PlayerService，否则不调；
+//  并加 NSUserDefaults 面包屑（上次直接调用 / 上次找到的
+//  accessory），下次启动先记到日志里。
 //
 //  v4 fixes (2026-12-09, user report on v3):
 //   1. Settings entry never appeared: v3's Settings detection only
@@ -815,6 +828,17 @@ static NSString * const kStyleDefaultsKey = @"settings.bottomBarStyle";
 // v1.26 (thirteenth pass): diagnostic-log on/off switch, persisted
 // separately from the style so the switch survives restarts.
 static NSString * const kDiagLogEnabledDefaultsKey = @"CodaTweakDiagLogEnabled";
+/// Crash breadcrumbs (v1.27 crash fix #2, V127_CRASH_ANALYSIS.md §5):
+/// the in-memory diagnostic log is lost when the app dies, so a
+/// crash leaves no plugin log behind. Before acting on a resolved
+/// singleton or a newly-found accessory, persist what is about to
+/// be acted on; CodaTweakInit logs it first on the next launch.
+/// That way the NEXT crash is diagnosable without waiting for an
+/// .ips. The player-call breadcrumb deliberately does NOT message
+/// the service object (only its pointer) — it is written before
+/// validation, so the pointer may be anything.
+static NSString * const kLastPlayerCallDefaultsKey = @"CodaTweakLastPlayerServiceCall";
+static NSString * const kLastAccessoryDefaultsKey = @"CodaTweakLastAccessoryCandidate";
 static NSString * const kStyleOriginal = @"original";
 static NSString * const kStyleScrollCollapse = @"scrollCollapse";
 static NSString * const kStyleSafari = @"safari";
@@ -834,6 +858,13 @@ static const char * const kPlayerServiceNextPrefix = "_$s8CodaCore13PlayerServic
 static const char * const kPlayerServiceNextContains = "advanceToNext";
 static const char * const kPlayerServiceNextSuffix = "13userInitiatedySb_tF";
 
+/// Type-metadata accessor for PlayerService (v1.27 crash fix #2):
+/// used to verify that the pointer read from the shared storage
+/// really is a PlayerService instance before any direct call.
+/// Resolved by the same symbol-table lookup as the other addresses
+/// (beta1 0x1004f8f50, beta3 0x1005d014c).
+static const char * const kPlayerServiceMetadataSymbol = "_$s8CodaCore13PlayerServiceCMa";
+
 // Build-15 fallback VM addresses (image base 0x100000000), verified
 // from the Mach-O symtab and disassembly (see ANALYSIS.md). ONLY valid
 // for official 0.1.6-beta1 build 15 — they are used ONLY when the
@@ -844,6 +875,7 @@ static const uintptr_t kPlayerServiceStorageVMAddr = 0x100ea6850ULL; // ACvpZ
 static const uintptr_t kPlayerTogglePlayPauseVMAddr = 0x1004b156cULL;
 static const uintptr_t kPlayerPreviousVMAddr       = 0x1004b1fa0ULL;
 static const uintptr_t kPlayerAdvanceNextVMAddr    = 0x1004c271cULL; // advanceToNext(userInitiated:)
+static const uintptr_t kPlayerServiceMetadataVMAddr = 0x1004f8f50ULL; // metadata accessor (Ma), build 15 only
 
 // Geometry, measured from Apple Music's collapsed bar (beta2, build 23).
 static const CGFloat kBarHeight = 49.0;          // middle capsule height
@@ -894,9 +926,6 @@ static UIVisualEffect *CodaGlassEffect(void) {
 
 #pragma mark - PlayerService bridge (runtime-resolved addresses)
 
-typedef void (*CodaPlayerVoidFn)(id);
-typedef void (*CodaPlayerBoolFn)(id, BOOL);
-
 /// Resolved runtime addresses (vmaddr + slide). 0 = not resolved.
 static uintptr_t gPlayerStorageAddr = 0;
 static uintptr_t gPlayerToggleAddr = 0;
@@ -904,6 +933,7 @@ static uintptr_t gPlayerPreviousAddr = 0;
 static uintptr_t gPlayerAdvanceNextAddr = 0;
 static BOOL gPlayerAddressesResolved = NO;
 static BOOL gDirectPlaybackAvailable = NO;
+static uintptr_t gPlayerMetadataAccessorAddr = 0;
 
 /// v19: stale-rate guard state for the capsule play/pause icon.
 /// MPNowPlayingInfoCenter can hold the PREVIOUS session's info
@@ -1095,20 +1125,26 @@ static BOOL CodaResolvePlayerAddresses(void) {
     uintptr_t toggle = CodaLookupSymbolInMainBinary(kPlayerServiceToggleSymbol);
     uintptr_t prev = CodaLookupSymbolInMainBinary(kPlayerServicePreviousSymbol);
     uintptr_t next = CodaLookupAdvanceToNextInMainBinary();
+    // v1.27 crash fix #2: the type-metadata accessor, needed to
+    // verify the singleton before any direct call (see
+    // CodaIsValidPlayerService). Resolved the same way as the rest.
+    uintptr_t metaAcc = CodaLookupSymbolInMainBinary(kPlayerServiceMetadataSymbol);
     // v5: validate before trusting. The method addresses must be real
     // code (__TEXT) and the storage address a real global (__DATA /
     // __DATA_CONST). A lookup that returns an address outside those
     // segments matched the wrong symbol — using it would crash, so the
     // whole direct path is disabled and playback uses accessibility.
-    if (storage && toggle && prev && next &&
+    if (storage && toggle && prev && next && metaAcc &&
         CodaAddressIsInDataSegment(storage) &&
         CodaAddressIsInTextSegment(toggle) &&
         CodaAddressIsInTextSegment(prev) &&
-        CodaAddressIsInTextSegment(next)) {
+        CodaAddressIsInTextSegment(next) &&
+        CodaAddressIsInTextSegment(metaAcc)) {
         gPlayerStorageAddr = storage;
         gPlayerToggleAddr = toggle;
         gPlayerPreviousAddr = prev;
         gPlayerAdvanceNextAddr = next;
+        gPlayerMetadataAccessorAddr = metaAcc;
         gDirectPlaybackAvailable = YES;
         return YES;
     }
@@ -1117,21 +1153,25 @@ static BOOL CodaResolvePlayerAddresses(void) {
         kPlayerServiceStorageVMAddr != 0 &&
         kPlayerTogglePlayPauseVMAddr != 0 &&
         kPlayerPreviousVMAddr != 0 &&
-        kPlayerAdvanceNextVMAddr != 0) {
+        kPlayerAdvanceNextVMAddr != 0 &&
+        kPlayerServiceMetadataVMAddr != 0) {
         uintptr_t slide = (uintptr_t)_dyld_get_image_vmaddr_slide(0);
         uintptr_t fbStorage = kPlayerServiceStorageVMAddr + slide;
         uintptr_t fbToggle = kPlayerTogglePlayPauseVMAddr + slide;
         uintptr_t fbPrev = kPlayerPreviousVMAddr + slide;
         uintptr_t fbNext = kPlayerAdvanceNextVMAddr + slide;
+        uintptr_t fbMeta = kPlayerServiceMetadataVMAddr + slide;
         // Same validation for the hard-coded fallback (defense in depth).
         if (CodaAddressIsInDataSegment(fbStorage) &&
             CodaAddressIsInTextSegment(fbToggle) &&
             CodaAddressIsInTextSegment(fbPrev) &&
-            CodaAddressIsInTextSegment(fbNext)) {
+            CodaAddressIsInTextSegment(fbNext) &&
+            CodaAddressIsInTextSegment(fbMeta)) {
             gPlayerStorageAddr = fbStorage;
             gPlayerToggleAddr = fbToggle;
             gPlayerPreviousAddr = fbPrev;
             gPlayerAdvanceNextAddr = fbNext;
+            gPlayerMetadataAccessorAddr = fbMeta;
             gDirectPlaybackAvailable = YES;
             return YES;
         }
@@ -1152,18 +1192,100 @@ static id CodaPlayerServiceInstance(void) {
     return (__bridge id)raw;
 }
 
+/// Swift method calling convention (v1.27 crash fix #2 — the real
+/// cause of the 2026-12-11 12:41 crash, CodaIOS-2026-12-11-124128.ips):
+/// these PlayerService methods do NOT take self in x0 like an ObjC
+/// method or a C function. Swift passes self in x20 (callee-saved)
+/// and the explicit arguments in x0, x1, ... — proven by the app's
+/// own call sites in the beta3 binary: all six direct callers of
+/// advanceToNext set x0 = userInitiated (0/1) and x20 = the
+/// PlayerService instance just before the call, and the
+/// togglePlayPause caller loads the shared instance from the
+/// 0x1010295b0 storage straight into x20. All three methods save
+/// incoming x20 as self on entry (mov x19/x21, x20) and pass it on
+/// as x20 to every further method call.
+/// The old code called them through a plain C function pointer,
+/// fn(svc, YES): x0 = the instance pointer (read by the method as
+/// the Bool userInitiated — nonzero, so "true"), x1 = YES, and x20
+/// = whatever garbage the ObjC caller happened to hold. The method
+/// then used that garbage as self; reading a @Published property
+/// off it returned 0x2, and swift_unknownObjectRetain(0x2) faulted
+/// (EXC_BAD_ACCESS at 0x2, x0 = 2 — exactly the .ips). The function
+/// address (0x100588438) and the singleton storage (0x1010295b0)
+/// were both correct; only the calling convention was wrong. So the
+/// direct path can NEVER be called through a C function pointer.
+/// These two tiny trampolines do the register shuffle: save the
+/// caller's x20/lr, move self into x20 and the argument into x0,
+/// branch to the method, restore x20/lr and return. Plain assembly
+/// (no Swift in this dylib); x20 is preserved, so the ObjC caller
+/// never notices.
+__asm__(
+    ".text\n"
+    ".globl _CodaSwiftCallVoid\n"
+    ".private_extern _CodaSwiftCallVoid\n"
+    "_CodaSwiftCallVoid:\n"          // x0 = fn, x1 = self
+    "  stp x20, x30, [sp, #-16]!\n"
+    "  mov x16, x0\n"
+    "  mov x20, x1\n"
+    "  mov x0, #0\n"
+    "  blr x16\n"
+    "  ldp x20, x30, [sp], #16\n"
+    "  ret\n"
+    ".globl _CodaSwiftCallBool\n"
+    ".private_extern _CodaSwiftCallBool\n"
+    "_CodaSwiftCallBool:\n"          // x0 = fn, x1 = self, x2 = arg
+    "  stp x20, x30, [sp, #-16]!\n"
+    "  mov x16, x0\n"
+    "  mov x20, x1\n"
+    "  mov x0, x2\n"
+    "  blr x16\n"
+    "  ldp x20, x30, [sp], #16\n"
+    "  ret\n"
+);
+extern void CodaSwiftCallVoid(uintptr_t fn, id self);
+extern void CodaSwiftCallBool(uintptr_t fn, id self, BOOL arg);
+
+/// Is this pointer really a PlayerService instance? (v1.27 crash
+/// fix #2, second layer.) The pointer comes from the shared
+/// storage, which is verified to be the right global — but a
+/// wrong/uninitialised value there used to be passed straight into
+/// the method as self. Check, in order: non-nil, 16-byte aligned,
+/// a plausible heap address, and — decisively — that the object's
+/// type metadata (read from the instance: offset +8 for a pure
+/// Swift class, offset +0 isa for an ObjC-rooted one) is exactly
+/// the PlayerService metadata returned by the type-metadata
+/// accessor (_$s...CMa, resolved like the other addresses).
+/// Anything else is refused and the caller falls back to
+/// accessibility / does nothing. Never call on an unverified
+/// pointer: a wrong self crashes inside the method just like the
+/// wrong x20 did. (NSClassFromString(@"CodaCore.PlayerService")
+/// cannot be used here: that dotted name string is not in the
+/// binary, so it returns nil.)
+static BOOL CodaIsValidPlayerService(id svc) {
+    if (!svc) return NO;
+    uintptr_t p = (uintptr_t)svc;
+    if ((p & 0xF) != 0) return NO;
+    if (p < 0x100000000ULL) return NO;
+    if (gPlayerMetadataAccessorAddr == 0) return NO;
+    typedef void *(*CodaMetadataAccessorFn)(long);
+    CodaMetadataAccessorFn ma = (CodaMetadataAccessorFn)gPlayerMetadataAccessorAddr;
+    void *expected = ma(0);
+    if (!expected) return NO;
+    void *at0 = *(void **)p;
+    void *at8 = *(void **)(p + 8);
+    return (at0 == expected || at8 == expected);
+}
+
 static void CodaPlayerCallVoid(uintptr_t runtimeAddr, id svc) {
     if (!svc || runtimeAddr == 0) return;
-    CodaPlayerVoidFn fn = (CodaPlayerVoidFn)runtimeAddr;
-    if (!fn) return;
-    fn(svc);
+    if (!CodaIsValidPlayerService(svc)) return;
+    CodaSwiftCallVoid(runtimeAddr, svc);
 }
 
 static void CodaPlayerCallBool(uintptr_t runtimeAddr, id svc, BOOL arg) {
     if (!svc || runtimeAddr == 0) return;
-    CodaPlayerBoolFn fn = (CodaPlayerBoolFn)runtimeAddr;
-    if (!fn) return;
-    fn(svc, arg);
+    if (!CodaIsValidPlayerService(svc)) return;
+    CodaSwiftCallBool(runtimeAddr, svc, arg);
 }
 
 #pragma mark - iOS 26 tab-bar hiding (runtime, no compile-time reference)
@@ -1526,6 +1648,12 @@ static NSString *CodaShortClassName(Class cls) {
 // persisted log switch, and the foreground auto-tap (plus its
 // button collector and the portrait check it uses).
 - (NSString *)diagLogFullText;
+// v1.27 crash fix #2: breadcrumbs — one ring-log line that bypasses
+// the log switch (so a previous run's last action survives even
+// when the switch was off), and the two NSUserDefaults writers.
+- (void)diagLogBreadcrumb:(NSString *)format, ...;
+- (void)writePlayerCallBreadcrumbWithAction:(NSInteger)action service:(id)svc;
+- (void)writeAccessoryBreadcrumb:(UIView *)view;
 - (void)setDiagLogEnabled:(BOOL)enabled;
 - (void)foregroundAutoTapCurrentTab;
 - (void)collectTabButtonsInView:(UIView *)view into:(NSMutableArray<UIControl *> *)out remaining:(NSInteger *)remaining;
@@ -2220,6 +2348,51 @@ static NSString *CodaShortClassName(Class cls) {
     NSArray<NSString *> *lines = self.diagLogLines ?: @[];
     if (lines.count == 0) return @"（暂无日志）";
     return [lines componentsJoinedByString:@"\n"];
+}
+
+/// Ring-log line that bypasses the diagnostic-log switch (v1.27
+/// crash fix #2): crash breadcrumbs are written here on launch so
+/// the previous run's last direct call / last accessory survives
+/// even when the switch was off — that is the whole point of the
+/// breadcrumb. One line per launch, at most.
+- (void)diagLogBreadcrumb:(NSString *)format, ... {
+    if (![NSThread isMainThread]) return;
+    va_list args;
+    va_start(args, format);
+    NSString *msg = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    if (!self.diagLogLines) self.diagLogLines = [NSMutableArray array];
+    if (self.diagStartTime == 0) self.diagStartTime = CFAbsoluteTimeGetCurrent();
+    NSTimeInterval t = CFAbsoluteTimeGetCurrent() - self.diagStartTime;
+    [self.diagLogLines addObject:[NSString stringWithFormat:@"[+%05.1fs] %@", t, msg]];
+    while (self.diagLogLines.count > 120) [self.diagLogLines removeObjectAtIndex:0];
+}
+
+/// Persist what the next direct PlayerService call is about to act
+/// on (v1.27 crash fix #2). Called in performPlayerAction before
+/// the call; CodaTweakInit logs it on the next launch. Deliberately
+/// does NOT message the service object — only its pointer — because
+/// this runs before validation, so the pointer may be anything.
+- (void)writePlayerCallBreadcrumbWithAction:(NSInteger)action service:(id)svc {
+    uintptr_t fn = (action == 0) ? gPlayerToggleAddr : (action == 1) ? gPlayerPreviousAddr : gPlayerAdvanceNextAddr;
+    [[NSUserDefaults standardUserDefaults] setObject:@{
+        @"act": @(action),
+        @"fn": [NSString stringWithFormat:@"0x%llx", (unsigned long long)fn],
+        @"svc": [NSString stringWithFormat:@"%p", svc],
+        @"t": @([[NSDate date] timeIntervalSince1970]),
+    } forKey:kLastPlayerCallDefaultsKey];
+}
+
+/// Persist what was just accepted as the accessory (v1.27 crash
+/// fix #2). Called in ensureAccessoryView whenever a new accessory
+/// is found and cached; CodaTweakInit logs it on the next launch.
+- (void)writeAccessoryBreadcrumb:(UIView *)view {
+    if (!view) return;
+    [[NSUserDefaults standardUserDefaults] setObject:@{
+        @"class": NSStringFromClass([view class]),
+        @"frame": NSStringFromCGRect(view.frame),
+        @"t": @([[NSDate date] timeIntervalSince1970]),
+    } forKey:kLastAccessoryDefaultsKey];
 }
 
 /// v1.26 (thirteenth pass): persist the diagnostic-log switch
@@ -4326,6 +4499,11 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         route = @"acc";
     } else if (CodaResolvePlayerAddresses()) {
         id svc = CodaPlayerServiceInstance();
+        // v1.27 crash fix #2 — breadcrumb first (see
+        // writePlayerCallBreadcrumbWithAction:): if this call
+        // crashes, the in-memory log is lost, but the next launch
+        // logs what was attempted.
+        [self writePlayerCallBreadcrumbWithAction:action service:svc];
         if (svc) {
             if (action == 0) {
                 CodaPlayerCallVoid(gPlayerToggleAddr, svc);
@@ -4470,6 +4648,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         if (!found) found = [self locateAccessoryByGeometryInView:tabs.view];
         if (found) {
             self.accessoryView = found;
+            [self writeAccessoryBreadcrumb:found];
             return found;
         }
     }
@@ -4481,6 +4660,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     UIView *winFound = [self locateAccessoryInMainWindow];
     if (winFound) {
         self.accessoryView = winFound;
+        [self writeAccessoryBreadcrumb:winFound];
         [self diagLog:@"ACC located via window: %@ %.0fx%.0f",
             NSStringFromClass([winFound class]),
             winFound.bounds.size.width, winFound.bounds.size.height];
@@ -5282,6 +5462,16 @@ __attribute__((constructor)) static void CodaTweakInit(void) {
         if (![manager checkTargetApp]) return;
         manager.enabled = YES;
         manager.directPlaybackAvailable = [manager checkDirectPlayback];
+
+        // v1.27 crash fix #2 — crash breadcrumbs: the in-memory log
+        // is lost when the app dies, so if the last run ended in a
+        // crash, log what it was about to act on. This bypasses the
+        // log switch on purpose: it is one line, and it only exists
+        // to make the next crash diagnosable.
+        NSDictionary *lastPlayer = [[NSUserDefaults standardUserDefaults] objectForKey:kLastPlayerCallDefaultsKey];
+        if (lastPlayer) [manager diagLogBreadcrumb:@"CRUMB last direct call: %@", lastPlayer];
+        NSDictionary *lastAcc = [[NSUserDefaults standardUserDefaults] objectForKey:kLastAccessoryDefaultsKey];
+        if (lastAcc) [manager diagLogBreadcrumb:@"CRUMB last accessory: %@", lastAcc];
 
         NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
         // Install (or re-install) once the app is up and the window exists.

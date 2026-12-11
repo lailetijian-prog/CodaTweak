@@ -20,6 +20,8 @@
 
 **没动的：** 滚动收缩的自动点当前 tab、日志开关默认关、复制到剪贴板、仓库链接、三样式、入口、双指长按，全部照 v1.26。不调 `setTabBarHidden` 去模拟收缩。
 
+**v1.27 闪退修复 #2（2026-12-11，主人发来系统崩溃日志 `CodaIOS-2026-12-11-124128.ips`）：** 上一轮“定位器返回列表 cell”的修法没修对——左滑切歌崩在 `PlayerService.advanceToNext` 里读 @Published 属性时 `swift_unknownObjectRetain(0x2)`（EXC_BAD_ACCESS at 0x2，x0 = 2；beta3 build 18，启动后约 15 秒）。真正的原因是**调用约定错了**：Swift 方法的 self 在 x20，不在 x0——beta3 二进制里 6 个 `advanceToNext` 调用点全部是 `x0=Bool、x20=self`，`togglePlayPause` 调用点直接把 shared 实例从 `0x1010295b0` 读进 x20，三个方法开头都是 `mov x19/x21, x20`；插件用 C 函数指针 `fn(svc, YES)` 是 `x0=self、x1=Bool`，x20 留的是垃圾，方法拿垃圾当 self 读属性就崩。函数地址（`advanceToNext` 0x100588438，.ips 证实）和单例存储（0x1010295b0，符号表证实）都是对的。**修法：** 三条直接调用（播放/暂停、上一首、下一首）改走汇编跳板 `CodaSwiftCallVoid` / `CodaSwiftCallBool`（self 进 x20、参数进 x0，调用方 x20/lr 照常保存恢复）；调用前用类型元数据 accessor（`_$s...CMa`，beta1 0x1004f8f50、beta3 0x1005d014c）校验单例是真的 PlayerService 实例（实例 +8 / +0 处的元数据等于 accessor 返回值），否则不调用、落回无障碍路或静默失败；build 15 硬编码地址只在 build 15 上用（这条没动）。**“有时候”才崩的原因：** 直接调这条路只在无障碍路失败时才走——accessory 定位到且有可点按钮时（一般是正在播放、胶囊有内容）走无障碍路，根本走不到直接调；冷启动/待播未播时 accessory 是空条、无障碍路失败，才落到直接调、就崩。**面包屑：** 直接调用前和新找到 accessory 时，把方法地址/单例指针、accessory 类名+frame 写进 NSUserDefaults（`CodaTweakLastPlayerServiceCall` / `CodaTweakLastAccessoryCandidate`），下次启动先记到日志里（一行，绕过日志开关）——插件自己的日志是内存环，App 一死就没了，下次再闪退不用只靠 .ips。点按进播放页那条路（reveal）不直接调 PlayerService，所以不在这次修法里；点播放/暂停走的是同一条直接调，已一起修好。
+
 ## v1.26（2026-12-10，发布版）：换思路——切后台回来自动点一下当前 tab 按钮；日志开关默认关；复制到剪贴板；面板底部加仓库链接
 
 **底子：第八版（`5ee41cba`，v1.25 + 诊断日志）。** 第九版 `d72a5c2`（platter 切换）、第十版 `b29defd`（platter 类名）、第十一版 `f6322c8`（scroll view 跟踪）、第十二版 `4ef0fb53`（frame 缩放）这条线全部作废——第十二版主人也测了，还是不行。这一版不带回第九到第十二版的任何东西，也不碰 Safari。
