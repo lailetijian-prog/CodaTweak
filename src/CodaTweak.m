@@ -1758,6 +1758,14 @@ static NSString *CodaShortClassName(Class cls) {
 - (BOOL)isTabBarChromeView:(UIView *)view;
 - (BOOL)openNowPlayingViaDirectHitTestAtPoint:(CGPoint)pointInWindow inWindow:(UIWindow *)window;
 - (BOOL)refreshPlaybackPresentationForReveal;
+// v1.27 fix #5: frame-only accessory locate (the SwiftUI-drawn
+// mini player has no UIKit content/controls, so every tier misses
+// it) + accessibility activation of a located graphics accessory
+// (defined below their callers).
+- (UIView *)locateAccessoryByFrameInWindow:(UIWindow *)window;
+- (BOOL)isNativeMiniPlayerGraphicsView:(UIView *)view inWindow:(UIWindow *)window;
+- (BOOL)activateAccessoryViaAccessibility:(UIView *)accessory inWindow:(UIWindow *)window;
+- (CGRect)accessibilityFrameOf:(id)element;
 // v1.27 crash fix #2: breadcrumbs — one ring-log line that bypasses
 // the log switch (so a previous run's last action survives even
 // when the switch was off), and the two NSUserDefaults writers.
@@ -4774,6 +4782,87 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     return [self locateAccessoryInFloatingBar:window];
 }
 
+/// v1.27 fix #5: frame-only accessory locate, window-wide. The
+/// SwiftUI-drawn mini player (_UIGraphicsView, 378x52 just above
+/// the tab bar on the owner's 420pt window) has no UIKit cover or
+/// label (content tier misses it) and no UIControl or tap gesture
+/// (geometry + relaxed tiers miss it), and it may not live inside
+/// the floating-bar container (structural tier misses it) — so
+/// every tier misses a view that is on screen and playing. This
+/// tier matches on frame alone: bottom edge just above the tab
+/// bar top (within 24pt), height 30–80pt, width >= 50% of the
+/// window. Excludes the plugin's own bar, platters, scroll-view
+/// subtrees (list cells), the tab bar itself, and any view whose
+/// subtree contains a UITabBar (a wrapper around both accessory
+/// and tab bar must never be returned). Bounded (3000 visits)
+/// like the v17 sweep. Used only by the tap-reveal locate path
+/// (via locateAccessoryInFloatingBar) and the ACC diagnostic —
+/// never by playback control, so a wrong return can only make a
+/// tap do nothing, never change a track.
+- (UIView *)locateAccessoryByFrameInWindow:(UIWindow *)window {
+    if (!window || window.bounds.size.height <= 0) return nil;
+    UITabBarController *tabs = self.tabBarController;
+    CGFloat tabBarTop = 0;
+    if (tabs && tabs.tabBar) {
+        CGRect f = [tabs.tabBar convertRect:tabs.tabBar.bounds toView:window];
+        if (f.size.height > 0) tabBarTop = CGRectGetMinY(f);
+    }
+    if (tabBarTop <= 0) tabBarTop = window.bounds.size.height - 83.0;
+    NSInteger remaining = 3000;
+    return [self locateAccessoryByFrameFromView:window topContainer:window tabBarTop:tabBarTop remaining:&remaining];
+}
+
+- (UIView *)locateAccessoryByFrameFromView:(UIView *)view topContainer:(UIView *)topContainer tabBarTop:(CGFloat)tabBarTop remaining:(NSInteger *)remaining {
+    if (!view || *remaining <= 0) return nil;
+    for (UIView *sub in view.subviews) {
+        if (*remaining <= 0) break;
+        (*remaining)--;
+        if ([self isPluginOwnedView:sub]) continue;
+        if ([self isPlatterView:sub]) continue;
+        if ([sub isKindOfClass:[UIScrollView class]]) continue;
+        if ([sub isKindOfClass:[UITabBar class]]) continue;
+        CGRect frame = [self untransformedFrameOfView:sub inContainer:topContainer];
+        CGFloat bottomGap = tabBarTop - CGRectGetMaxY(frame);
+        if (bottomGap >= -1.0 && bottomGap <= 24.0 &&
+            frame.size.height >= 30.0 && frame.size.height <= 80.0 &&
+            frame.size.width >= topContainer.bounds.size.width * 0.5 &&
+            ![self diagSubtreeContainsTabBar:sub]) {
+            return sub;
+        }
+        UIView *deeper = [self locateAccessoryByFrameFromView:sub topContainer:topContainer tabBarTop:tabBarTop remaining:remaining];
+        if (deeper) return deeper;
+    }
+    return nil;
+}
+
+/// v1.27 fix #5: is this view the native SwiftUI-drawn mini
+/// player? Class is a SwiftUI graphics view, frame is the
+/// mini-player's frame (wide, ~52pt tall, bottom edge just above
+/// the tab bar top), and it is not the plugin's own bar. Used to
+/// gate the accessibility activation in the direct-hit route —
+/// only a view that passes this check is ever activated, so a tap
+/// can never press a tab button, a song row, or the plugin's own
+/// capsule. (Tab chrome / scroll-view / plugin-owned ancestors
+/// are already excluded by the caller's forbidden check.)
+- (BOOL)isNativeMiniPlayerGraphicsView:(UIView *)view inWindow:(UIWindow *)window {
+    if (!view || !window) return NO;
+    NSString *name = NSStringFromClass([view class]);
+    if (![name containsString:@"_UIGraphicsView"]) return NO;
+    if ([self isPluginOwnedView:view]) return NO;
+    CGRect frame = [view convertRect:view.bounds toView:window];
+    if (frame.size.width < window.bounds.size.width * 0.5) return NO;
+    if (frame.size.height < 30.0 || frame.size.height > 80.0) return NO;
+    UITabBarController *tabs = self.tabBarController;
+    CGFloat tabBarTop = 0;
+    if (tabs && tabs.tabBar) {
+        CGRect f = [tabs.tabBar convertRect:tabs.tabBar.bounds toView:window];
+        if (f.size.height > 0) tabBarTop = CGRectGetMinY(f);
+    }
+    if (tabBarTop <= 0) tabBarTop = window.bounds.size.height - 83.0;
+    CGFloat bottomGap = tabBarTop - CGRectGetMaxY(frame);
+    return bottomGap >= -1.0 && bottomGap <= 24.0;
+}
+
 /// v1.27 (third pass): structural accessory locate. Find the
 /// iOS 26 floating-bar container in the window, then the
 /// bottom-anchored bar inside it. Frame rules only — no content
@@ -4787,8 +4876,24 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     if (!window) return nil;
     UIView *barContainer = [self findViewWithClassSubstring:@"FloatingBarContainerView" inView:window];
     if (!barContainer) barContainer = [self findViewWithClassSubstring:@"FloatingBarHostingView" inView:window];
-    if (!barContainer) return nil;
-    return [self findBottomAnchoredBarInView:barContainer topContainer:window];
+    if (barContainer) {
+        UIView *found = [self findBottomAnchoredBarInView:barContainer topContainer:window];
+        if (found) return found;
+    }
+    // v1.27 fix #5: the SwiftUI-drawn mini player (_UIGraphicsView)
+    // may not live inside the floating-bar container at all — the
+    // 14:46 log proved the structural tier above returns nil while
+    // the direct-hit probe finds it at 378x52 just above the tab
+    // bar. Fall back to a frame-only, window-wide search (no
+    // content / tappability requirement — that is the point). The
+    // find is logged so the ACC struct= column reports it.
+    UIView *frameFound = [self locateAccessoryByFrameInWindow:window];
+    if (frameFound) {
+        [self diagLog:@"ACC frame-tier found %@ %.0fx%.0f @y=%.0f",
+            NSStringFromClass([frameFound class]), frameFound.bounds.size.width,
+            frameFound.bounds.size.height, [frameFound convertPoint:CGPointZero toView:window].y];
+    }
+    return frameFound;
 }
 
 /// Recursive class-name search (substring match — the hosting
@@ -5031,6 +5136,15 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
             [strongSelf diagLog:@"TAP reveal retry aborted (background)"];
             return;
         }
+        // v1.27 fix #5: re-hide the capsule before probing. The
+        // 1s heartbeat / Now Playing timer can unhide it during
+        // the 0.15s wait (refreshBarVisibility sets hidden = NO);
+        // the 14:46 log proved the retry's probes then hit the
+        // plugin's own CodaMarqueeLabel / CodaBarHostView instead
+        // of the native accessory. (refreshBarVisibility is also
+        // guarded on revealRetryPending now, so this is belt and
+        // braces — and it covers any other path that unhid it.)
+        if (strongSelf.barHost) strongSelf.barHost.hidden = YES;
         UIView *retryAccessory = [strongSelf locateAccessoryInView:retryTabs.view];
         if (!retryAccessory) retryAccessory = [strongSelf locateAccessoryByGeometryInView:retryTabs.view];
         if (!retryAccessory) retryAccessory = [strongSelf locateAccessoryInMainWindow];
@@ -5102,6 +5216,10 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
         v = v.superview;
     }
     if (!triggered) triggered = [self fireTapGestureInView:accessory];
+    // v1.27 fix #5: the SwiftUI-drawn accessory has no UIKit
+    // button or tap gesture, so the two lines above miss it.
+    // Activate its accessibility element instead (public API).
+    if (!triggered) triggered = [self activateAccessoryViaAccessibility:accessory inWindow:window];
     if (!triggered) triggered = [self openNowPlayingViaWidestAccessoryButton];
     return triggered;
 }
@@ -5222,6 +5340,23 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
             a = a.superview;
         }
         if (forbidden) continue;
+        // v1.27 fix #5: the hit may be the SwiftUI-drawn mini
+        // player itself (_UIGraphicsView just above the tab bar) —
+        // not a UIControl, no tap gesture on it or its ancestors,
+        // so the control walk and gesture attempts below both
+        // miss it. Activate its accessibility element instead
+        // (checked against the mini-player frame first, so only
+        // a real accessory candidate is ever activated).
+        UIView *graphicsCandidate = nil;
+        UIView *c = hit;
+        for (NSInteger level = 0; level < 3 && c && c != window; level++) {
+            if ([self isNativeMiniPlayerGraphicsView:c inWindow:window]) { graphicsCandidate = c; break; }
+            c = c.superview;
+        }
+        if (graphicsCandidate && [self activateAccessoryViaAccessibility:graphicsCandidate inWindow:window]) {
+            [self diagLog:@"TAP OK via direct-hit-accessibility %@ at (%.0f,%.0f)", NSStringFromClass([graphicsCandidate class]), p.x, p.y];
+            return YES;
+        }
         // Walk up to a UIControl and press it.
         UIView *v = hit;
         while (v && v != window) {
@@ -5499,6 +5634,75 @@ static void collectAccessibleElementsInView(UIView *view,
     return [buttons copy];
 }
 
+/// v1.27 fix #5: activate a located accessory through its
+/// accessibility elements. The SwiftUI-drawn mini player
+/// (_UIGraphicsView) has no UIKit button and no tap gesture, so
+/// triggerAccessory's control walk and gesture firing both miss
+/// it — but SwiftUI still exposes the track area as an
+/// accessibility element, and accessibilityActivate is pure
+/// public API (no address, no gesture firing, cannot crash).
+/// Preference order: the accessory view itself (if it is a button
+/// element), then an element whose label matches the current
+/// track title, then the widest button inside the accessory
+/// frame. A candidate button must be at least 100pt wide unless
+/// its label matches the track title — the transport buttons are
+/// ~36pt, so a tap can never start playback or change tracks
+/// through this route. Logs the outcome either way.
+- (BOOL)activateAccessoryViaAccessibility:(UIView *)accessory inWindow:(UIWindow *)window {
+    if (!accessory || !window) return NO;
+    CGRect accFrame = [accessory convertRect:accessory.bounds toView:window];
+    if (accessory.isAccessibilityElement &&
+        (accessory.accessibilityTraits & UIAccessibilityTraitButton) != 0) {
+        if ([accessory respondsToSelector:@selector(accessibilityActivate)] &&
+            [accessory accessibilityActivate]) {
+            [self diagLog:@"TAP accessory activate OK self %@ %.0fx%.0f",
+                NSStringFromClass([accessory class]), accFrame.size.width, accFrame.size.height];
+            return YES;
+        }
+    }
+    NSMutableArray<id> *found = [NSMutableArray array];
+    NSMutableSet<NSValue *> *visited = [NSMutableSet set];
+    NSUInteger remaining = kAccessibilityVisitBudget;
+    collectAccessibleElementsInView(accessory, found, visited, &remaining);
+    NSString *title = self.lastTrackTitle;
+    id best = nil;
+    CGFloat bestWidth = 0;
+    for (id el in found) {
+        if (![el respondsToSelector:@selector(accessibilityTraits)]) continue;
+        if (([el accessibilityTraits] & UIAccessibilityTraitButton) == 0) continue;
+        CGRect f = [self accessibilityFrameOf:el];
+        if (CGRectIsEmpty(f) || !CGRectIntersectsRect(f, accFrame)) continue;
+        if (title.length > 0 && [el respondsToSelector:@selector(accessibilityLabel)]) {
+            NSString *label = [el accessibilityLabel];
+            if (label && [label containsString:title]) {
+                if ([el respondsToSelector:@selector(accessibilityActivate)] &&
+                    [el accessibilityActivate]) {
+                    [self diagLog:@"TAP accessory activate OK title-match %@ %.0fx%.0f label=%@",
+                        NSStringFromClass([el class]), f.size.width, f.size.height, label];
+                    return YES;
+                }
+            }
+        }
+        CGFloat w = CGRectGetWidth(f);
+        if (w > bestWidth) { bestWidth = w; best = el; }
+    }
+    // Widest button inside the accessory frame — but never a
+    // ~36pt transport button (that would start playback or change
+    // tracks). The track area is the wide element.
+    if (best && bestWidth >= 100.0 && [best respondsToSelector:@selector(accessibilityActivate)]) {
+        if ([best accessibilityActivate]) {
+            CGRect f = [self accessibilityFrameOf:best];
+            [self diagLog:@"TAP accessory activate OK widest %@ %.0fx%.0f",
+                NSStringFromClass([best class]), f.size.width, f.size.height];
+            return YES;
+        }
+    }
+    [self diagLog:@"TAP accessory activate FAILED elements=%lu acc=%@ %.0fx%.0f",
+        (unsigned long)found.count, NSStringFromClass([accessory class]),
+        accFrame.size.width, accFrame.size.height];
+    return NO;
+}
+
 /// Activate the accessory button for a playback action (0 toggle,
 /// 1 previous, 2 next). Label matching is preferred; the positional
 /// mapping (prev / play / next) is used only when exactly 3 buttons
@@ -5728,6 +5932,15 @@ static void collectAccessibleElementsInView(UIView *view,
     if (!self.barHost) return;
     UIWindow *window = [self hostWindow];
     if (!window || self.barHost.superview != window) return;
+    // v1.27 fix #5: a delayed reveal retry is in flight (the tab
+    // bar is deliberately visible for 0.15s and the capsule is
+    // hidden so the retry can probe the native UI). The 1s
+    // heartbeat / Now Playing timer must not unhide the capsule
+    // mid-retry — the 14:46 log proved the retry's probes then hit
+    // the plugin's own CodaMarqueeLabel / CodaBarHostView instead
+    // of the native accessory. The retry's restore puts the
+    // capsule back; skipping one visibility tick is harmless.
+    if (self.revealRetryPending) return;
     self.barHost.hidden = NO;
     UIViewController *top = [self topmostPresentedViewControllerInWindow:window];
     UIView *topView = top ? top.view : nil;
