@@ -946,6 +946,24 @@ static const uintptr_t kPlayerAdvanceNextVMAddr    = 0x1004c271cULL; // advanceT
 static const uintptr_t kPlayerServiceMetadataVMAddr = 0x1004f8f50ULL; // metadata accessor (Ma), build 15 only
 static const uintptr_t kPlayerRefreshVMAddr          = 0x1004dddd4ULL; // refreshPlaybackPresentation, build 15 only (v1.27 fix #4)
 
+// Build-18 fallback VM addresses (image base 0x100000000), verified
+// from the official 0.1.6-beta3 Mach-O symtab (see BETA3_ANALYSIS.md;
+// re-verified by direct LC_SYMTAB parse 2026-12-11: storage
+// 0x1010295b0, toggle 0x100572db4, prev 0x100573eec, next
+// 0x100588438, metadata accessor 0x1005d014c). ONLY valid for
+// official 0.1.6-beta3 build 18 — used ONLY when the runtime symbol
+// lookup fails AND CFBundleVersion == "18". Same rule as build 15:
+// never call them on any other build. (v1.27 fix #6: some users'
+// beta3 copies resolve no symbols at all — stripped symbol table
+// or a different binary — so the direct path was dead there and
+// every swipe fell through to route=none; the owner's beta3
+// resolves fine, which is why her swipes worked.)
+static const uintptr_t kPlayerServiceStorageVMAddr18 = 0x1010295b0ULL;
+static const uintptr_t kPlayerTogglePlayPauseVMAddr18 = 0x100572db4ULL;
+static const uintptr_t kPlayerPreviousVMAddr18 = 0x100573eecULL;
+static const uintptr_t kPlayerAdvanceNextVMAddr18 = 0x100588438ULL;
+static const uintptr_t kPlayerServiceMetadataVMAddr18 = 0x1005d014cULL;
+
 // Geometry, measured from Apple Music's collapsed bar (beta2, build 23).
 static const CGFloat kBarHeight = 49.0;          // middle capsule height
 static const CGFloat kSideButtonDiameter = 49.0; // round side buttons
@@ -1002,6 +1020,11 @@ static uintptr_t gPlayerPreviousAddr = 0;
 static uintptr_t gPlayerAdvanceNextAddr = 0;
 static BOOL gPlayerAddressesResolved = NO;
 static BOOL gDirectPlaybackAvailable = NO;
+// v1.27 fix #6: why the direct path is unavailable (nil = ok).
+// Set by CodaResolvePlayerAddresses; reported in the PLAY log line
+// so a "direct=0" on someone else's build can be told apart from a
+// broken path. Only constant strings are assigned here.
+static NSString *gPlayerResolveFailReason = nil;
 static uintptr_t gPlayerMetadataAccessorAddr = 0;
 /// v1.27 fix #4: refreshPlaybackPresentation, resolved INDEPENDENTLY
 /// of the three playback addresses above — it must never gate the
@@ -1222,8 +1245,19 @@ static BOOL CodaResolvePlayerAddresses(void) {
         gPlayerAdvanceNextAddr = next;
         gPlayerMetadataAccessorAddr = metaAcc;
         gDirectPlaybackAvailable = YES;
+        gPlayerResolveFailReason = nil;
         return YES;
     }
+    // v1.27 fix #6: record which lookup failed, for the PLAY log
+    // line — a bare "direct=0" does not say whether the symbol
+    // table is stripped, one symbol is missing, or a resolved
+    // address failed the segment check.
+    if (!storage) gPlayerResolveFailReason = @"no-storage";
+    else if (!toggle) gPlayerResolveFailReason = @"no-toggle";
+    else if (!prev) gPlayerResolveFailReason = @"no-prev";
+    else if (!next) gPlayerResolveFailReason = @"no-next";
+    else if (!metaAcc) gPlayerResolveFailReason = @"no-meta";
+    else gPlayerResolveFailReason = @"segment";
     NSString *version = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"];
     if ([version isEqualToString:kCodaBundleVersion] &&
         kPlayerServiceStorageVMAddr != 0 &&
@@ -1249,8 +1283,45 @@ static BOOL CodaResolvePlayerAddresses(void) {
             gPlayerAdvanceNextAddr = fbNext;
             gPlayerMetadataAccessorAddr = fbMeta;
             gDirectPlaybackAvailable = YES;
+            gPlayerResolveFailReason = nil;
             return YES;
         }
+    }
+    // v1.27 fix #6: build-18 fallback — same pattern as build 15,
+    // gated on CFBundleVersion == "18". If this user's beta3 copy
+    // has no usable symbol table, the runtime lookup above fails
+    // every time and the direct path is dead; the hard-coded
+    // addresses (verified against the official beta3 binary) restore
+    // it. Same segment validation: if this copy has a different
+    // layout, validation fails and the direct path stays off rather
+    // than calling a wrong address.
+    if ([version isEqualToString:@"18"] &&
+        kPlayerServiceStorageVMAddr18 != 0 &&
+        kPlayerTogglePlayPauseVMAddr18 != 0 &&
+        kPlayerPreviousVMAddr18 != 0 &&
+        kPlayerAdvanceNextVMAddr18 != 0 &&
+        kPlayerServiceMetadataVMAddr18 != 0) {
+        uintptr_t slide = (uintptr_t)_dyld_get_image_vmaddr_slide(0);
+        uintptr_t fbStorage = kPlayerServiceStorageVMAddr18 + slide;
+        uintptr_t fbToggle = kPlayerTogglePlayPauseVMAddr18 + slide;
+        uintptr_t fbPrev = kPlayerPreviousVMAddr18 + slide;
+        uintptr_t fbNext = kPlayerAdvanceNextVMAddr18 + slide;
+        uintptr_t fbMeta = kPlayerServiceMetadataVMAddr18 + slide;
+        if (CodaAddressIsInDataSegment(fbStorage) &&
+            CodaAddressIsInTextSegment(fbToggle) &&
+            CodaAddressIsInTextSegment(fbPrev) &&
+            CodaAddressIsInTextSegment(fbNext) &&
+            CodaAddressIsInTextSegment(fbMeta)) {
+            gPlayerStorageAddr = fbStorage;
+            gPlayerToggleAddr = fbToggle;
+            gPlayerPreviousAddr = fbPrev;
+            gPlayerAdvanceNextAddr = fbNext;
+            gPlayerMetadataAccessorAddr = fbMeta;
+            gDirectPlaybackAvailable = YES;
+            gPlayerResolveFailReason = nil;
+            return YES;
+        }
+        gPlayerResolveFailReason = @"fb18-segment";
     }
     return NO;
 }
@@ -4652,10 +4723,11 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherG
     // build. The direct path itself is unchanged: build-15
     // hard-coded addresses are never used on any other build.
     NSString *dir = (action == 2) ? @"L(next)" : (action == 1) ? @"R(prev)" : @"toggle";
-    [self diagLog:@"PLAY act=%ld dir=%@ route=%@ acc=%@ direct=%d ver=%@",
+    [self diagLog:@"PLAY act=%ld dir=%@ route=%@ acc=%@ direct=%d ver=%@ resolve=%@",
         (long)action, dir, route ?: @"none",
         self.accessoryView ? @"Y" : @"N", (int)gDirectPlaybackAvailable,
-        [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"?"];
+        [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"?",
+        gPlayerResolveFailReason ?: @"ok"];
     // If neither route worked, do nothing — never call an unverified
     // address. Let Now Playing info catch up, then refresh the display.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
@@ -5710,7 +5782,12 @@ static void collectAccessibleElementsInView(UIView *view,
 /// (the caller then tries the direct path, or does nothing).
 - (BOOL)activateAccessoryButtonForAction:(NSInteger)action {
     NSArray<id> *buttons = [self accessoryButtonsSorted];
-    if (buttons.count == 0) return NO;
+    if (buttons.count == 0) {
+        // v1.27 fix #6: log it — without the count we cannot tell
+        // "no buttons exposed" from "buttons exposed but unmatched".
+        [self diagLog:@"PLAY acc no buttons act=%ld", (long)action];
+        return NO;
+    }
     NSArray<NSString *> *keywords = nil;
     if (action == 1) keywords = @[@"上一首", @"上一曲", @"Previous"];
     else if (action == 2) keywords = @[@"下一首", @"下一曲", @"Next"];
@@ -5722,8 +5799,11 @@ static void collectAccessibleElementsInView(UIView *view,
         for (NSString *keyword in keywords) {
             if ([label containsString:keyword]) {
                 if ([button respondsToSelector:@selector(accessibilityActivate)]) {
-                    return [button accessibilityActivate];
+                    BOOL ok = [button accessibilityActivate];
+                    if (!ok) [self diagLog:@"PLAY acc activate FAILED act=%ld label=%@", (long)action, label];
+                    return ok;
                 }
+                [self diagLog:@"PLAY acc no activate method act=%ld label=%@", (long)action, label];
                 return NO;
             }
         }
@@ -5734,9 +5814,24 @@ static void collectAccessibleElementsInView(UIView *view,
         NSInteger index = (action == 1) ? 0 : (action == 0) ? 1 : 2;
         id target = buttons[(NSUInteger)index];
         if ([target respondsToSelector:@selector(accessibilityActivate)]) {
-            return [target accessibilityActivate];
+            BOOL ok = [target accessibilityActivate];
+            if (!ok) [self diagLog:@"PLAY acc positional activate FAILED act=%ld", (long)action];
+            return ok;
         }
     }
+    // v1.27 fix #6: log what the accessory actually exposes, so the
+    // next log from another device shows whether prev/next buttons
+    // exist at all and what their labels are.
+    NSMutableArray<NSString *> *descs = [NSMutableArray array];
+    for (id b in buttons) {
+        NSString *label = nil;
+        if ([b respondsToSelector:@selector(accessibilityLabel)]) label = [b accessibilityLabel];
+        CGRect f = [self accessibilityFrameOf:b];
+        [descs addObject:[NSString stringWithFormat:@"%@(%.0f)", label ?: @"-", CGRectGetWidth(f)]];
+    }
+    [self diagLog:@"PLAY acc no match act=%ld buttons=%lu [%@]",
+        (long)action, (unsigned long)buttons.count,
+        [descs componentsJoinedByString:@", "]];
     return NO;
 }
 
