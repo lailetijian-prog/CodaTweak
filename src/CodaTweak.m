@@ -1857,6 +1857,7 @@ static NSString *CodaShortClassName(Class cls) {
 @property (nonatomic, assign) BOOL slidePending;
 
 + (instancetype)sharedManager;
+- (void)swipeTrackLeft:(BOOL)left;
 - (void)installIfNeeded;
 - (void)applyCurrentStyle;
 - (NSString *)readStyle;
@@ -6442,7 +6443,7 @@ static BOOL TapTrackButton(BOOL next) {
         UIImpactFeedbackGenerator *gen =
             [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
         [gen impactOccurred];
-        TapTrackButton(t.x < 0); // 左滑下一首，右滑上一首
+        [[CodaTweakManager sharedManager] swipeTrackLeft:(t.x < 0)]; // 左滑下一首，右滑上一首
     }
     if (pan.state == UIGestureRecognizerStateEnded ||
         pan.state == UIGestureRecognizerStateCancelled) gSwipeFired = NO;
