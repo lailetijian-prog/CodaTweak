@@ -6366,18 +6366,27 @@ static BOOL OnPlayerPage(void) {
     if (!info[MPMediaItemPropertyTitle]) return NO;
     UIWindow *win = KeyWindow();
     if (!win) return NO;
-    // 递归找可见 UITabBar
-    NSMutableArray *stack = [NSMutableArray arrayWithObject:win];
-    while (stack.count) {
-        UIView *v = stack.lastObject; [stack removeLastObject];
-        if ([v isKindOfClass:[UITabBar class]] && !v.hidden && v.alpha > 0.05 &&
-            v.frame.size.height > 10 && v.window == win) {
-            CGRect r = [v convertRect:v.bounds toView:win];
-            if (r.origin.y < win.bounds.size.height - 10) return NO; // tab bar 可见 -> 不在播放页
+    // 找最顶层 VC，类名含 Player/NowPlaying 才算播放页
+    UIViewController *vc = win.rootViewController;
+    while (vc) {
+        if (vc.presentedViewController) { vc = vc.presentedViewController; continue; }
+        if ([vc isKindOfClass:[UITabBarController class]]) {
+            vc = [(UITabBarController *)vc selectedViewController]; continue;
         }
-        [stack addObjectsFromArray:v.subviews];
+        if ([vc isKindOfClass:[UINavigationController class]]) {
+            vc = [(UINavigationController *)vc topViewController]; continue;
+        }
+        break;
     }
-    return YES;
+    if (!vc) return NO;
+    NSString *name = NSStringFromClass([vc class]);
+    if ([name containsString:@"Player"] || [name containsString:@"NowPlaying"]) return YES;
+    // SwiftUI hosting 时类名不含关键字：看子 VC
+    for (UIViewController *child in vc.childViewControllers) {
+        NSString *cn = NSStringFromClass([child class]);
+        if ([cn containsString:@"Player"] || [cn containsString:@"NowPlaying"]) return YES;
+    }
+    return NO;
 }
 
 static void CollectButtons(UIView *v, NSMutableArray *out) {
